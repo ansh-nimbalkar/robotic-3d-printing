@@ -44,7 +44,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 import spatialmath as sm
 import tf2_ros
 
+from move_robot.atomslicer_feedrates import load_motion_timing
+from move_robot.atomslicer_extrusion_schedule import export_extrusion_schedule
+from move_robot.atomslicer_dwells import insert_stationary_dwells
 from move_robot.ur10e_kinematics import JOINT_NAMES, UR10eKinematics
+from move_robot.ur16e_kinematics import UR16eKinematics
 
 
 RELIABLE_QOS = QoSProfile(
@@ -87,6 +91,10 @@ class TrajectoryTimingResult:
     retiming_iterations: int
     retimed_segment_count: int
     max_local_time_scale: float
+    max_joint_accel_limit_ratio: float
+    feedrate_mode: str
+    min_segment_speed_target_mm_s: float
+    max_segment_speed_target_mm_s: float
 
 
 @dataclass(frozen=True)
@@ -119,7 +127,7 @@ class ContinuityDiagnosticEvent:
 
 
 class AtomSlicerTrajectory(Node):
-    """Validate AtomSlicer TCP poses and build a controller-ready UR10e trajectory."""
+    """Validate AtomSlicer TCP poses against the selected UR model."""
 
     def __init__(self) -> None:
         super().__init__("atomslicer_trajectory")
@@ -130,6 +138,8 @@ class AtomSlicerTrajectory(Node):
         self.declare_parameter("tcp_pose_topic", "/atomslicer/tcp_poses")
         self.declare_parameter("joint_state_topic", "/joint_states")
         self.declare_parameter("base_frame", "base_link")
+        # UR16e is offline-analysis-only at this stage; no controller publishing.
+        self.declare_parameter("robot_model", "ur10e")
         self.declare_parameter("tf_timeout_sec", 1.0)
 
         # Full-resolution analysis is the default.  These two parameters are
@@ -187,12 +197,23 @@ class AtomSlicerTrajectory(Node):
             "/ur10e/target_joint_trajectory",
         )
         self.declare_parameter("publish_joint_trajectory", True)
+        # Optional audit CSV: never a controller command.
+        self.declare_parameter("joint_trajectory_preview_csv", "")
 
         # The legacy G-code interpreter used distance/speed timing, a 100 mm/s
         # robot Cartesian speed cap, a print-speed multiplier and a 5 s first
         # movement.  Preserve those semantics here, but apply the speed cap
         # after the multiplier so it can never be exceeded accidentally.
         self.declare_parameter("print_speed_mm_s", 20.0)
+        # Opt-in exact source feedrates from the same AtomSlicer G-code.
+        # When set, G-code positions MUST match the full PoseArray 1:1.
+        self.declare_parameter("gcode_file", "")
+        # Opt-in CSV diagnostics only. Does NOT command the extruder.
+        self.declare_parameter("extrusion_schedule_prefix", "")
+        self.declare_parameter("extrusion_scale_factor", 1.0)
+        # Opt-in: insert stationary duplicate poses for G-code prime/retract.
+        # Simulation/preview only: never publishes stepper commands.
+        self.declare_parameter("insert_stationary_extrusion_dwells", False)
         self.declare_parameter("print_speed_multiplier", 1.0)
         self.declare_parameter("robot_cartesian_speed_limit_mm_s", 100.0)
         self.declare_parameter("approach_duration_sec", 5.0)
@@ -229,13 +250,10 @@ class AtomSlicerTrajectory(Node):
         )
         self.declare_parameter("joint_acceleration_safety_factor", 0.8)
 
-        # Local retiming only increases durations where the cubic
-        # interpolation would exceed a configured joint VELOCITY limit.
-        #
-        # Acceleration is reported diagnostically but is not used as a hard
-        # timing gate here.  The legacy execution pipeline did not define a
-        # manufacturer-backed UR10e acceleration limit, so enforcing arbitrary
-        # software acceleration values would unnecessarily distort print speed.
+        # Enforce BOTH configured software velocity and acceleration limits.
+        # The acceleration values are conservative planning references, NOT
+        # validated UR manufacturer specifications. A failure to converge
+        # aborts publication rather than silently forwarding unsafe timing.
         self.declare_parameter("retiming_max_iterations", 20)
         self.declare_parameter("retiming_margin", 1.02)
 
@@ -253,6 +271,7 @@ class AtomSlicerTrajectory(Node):
         self.tcp_pose_topic = str(self.get_parameter("tcp_pose_topic").value)
         self.joint_state_topic = str(self.get_parameter("joint_state_topic").value)
         self.base_frame = str(self.get_parameter("base_frame").value)
+        self.robot_model = str(self.get_parameter("robot_model").value).strip().lower()
         self.tf_timeout_sec = float(self.get_parameter("tf_timeout_sec").value)
         self.analysis_stride = int(self.get_parameter("analysis_stride").value)
         self.max_poses = int(self.get_parameter("max_poses").value)
@@ -296,8 +315,21 @@ class AtomSlicerTrajectory(Node):
         self.publish_joint_trajectory = bool(
             self.get_parameter("publish_joint_trajectory").value
         )
+        self.joint_trajectory_preview_csv = str(
+            self.get_parameter("joint_trajectory_preview_csv").value
+        ).strip()
         self.print_speed_mm_s = float(
             self.get_parameter("print_speed_mm_s").value
+        )
+        self.gcode_file = str(self.get_parameter("gcode_file").value).strip()
+        self.extrusion_schedule_prefix = str(
+            self.get_parameter("extrusion_schedule_prefix").value
+        ).strip()
+        self.extrusion_scale_factor = float(
+            self.get_parameter("extrusion_scale_factor").value
+        )
+        self.insert_stationary_extrusion_dwells = bool(
+            self.get_parameter("insert_stationary_extrusion_dwells").value
         )
         self.print_speed_multiplier = float(
             self.get_parameter("print_speed_multiplier").value
@@ -345,7 +377,9 @@ class AtomSlicerTrajectory(Node):
         # ------------------------------------------------------------------
         # Kinematics and runtime state
         # ------------------------------------------------------------------
-        self.kinematics = UR10eKinematics()
+        self.kinematics = (
+            UR16eKinematics() if self.robot_model == "ur16e" else UR10eKinematics()
+        )
         self.current_q: Optional[np.ndarray] = None
         self.analysis_started = False
         self.analysis_complete = False
@@ -399,8 +433,14 @@ class AtomSlicerTrajectory(Node):
         )
 
         self.get_logger().info(
-            "AtomSlicer trajectory planner ready; controller execution remains owned by move_ur."
+            f"AtomSlicer {self.robot_model} planner ready; "
+            "controller execution remains owned by move_ur."
         )
+        if self.robot_model == "ur16e":
+            self.get_logger().warn(
+                "UR16e preview ONLY: nominal DH, no robot-specific calibration/collision "
+                "verification yet. Real-robot trajectory publication is prohibited."
+            )
         self.get_logger().info(
             f"Input={self.tcp_pose_topic}, base_frame={self.base_frame}, "
             f"analysis_stride={self.analysis_stride}."
@@ -413,6 +453,7 @@ class AtomSlicerTrajectory(Node):
         self.get_logger().info(
             f"Trajectory output={self.trajectory_command_topic}, "
             f"print_speed={self.print_speed_mm_s:.3f} mm/s, "
+            f"gcode_feedrates={'enabled' if self.gcode_file else 'disabled'}, "
             f"publish={self.publish_joint_trajectory}."
         )
 
@@ -442,6 +483,19 @@ class AtomSlicerTrajectory(Node):
     def _validate_parameters(self) -> None:
         if not self.base_frame:
             raise ValueError("base_frame must not be empty")
+        if self.robot_model not in ("ur10e", "ur16e"):
+            raise ValueError("robot_model must be ur10e or ur16e")
+        if self.robot_model == "ur16e":
+            if self.base_frame != "base":
+                raise ValueError(
+                    "UR16e nominal DH analysis requires base_frame:=base "
+                    "(NOT base_link, which is rotated 180 degrees)"
+                )
+            if self.publish_joint_trajectory:
+                raise ValueError(
+                    "UR16e AtomSlicer trajectory publication is NOT validated. "
+                    "Set publish_joint_trajectory:=false for offline planning."
+                )
         if not math.isfinite(self.tf_timeout_sec) or self.tf_timeout_sec <= 0.0:
             raise ValueError("tf_timeout_sec must be finite and > 0")
         if self.analysis_stride < 1:
@@ -494,6 +548,18 @@ class AtomSlicerTrajectory(Node):
             )
         if not self.trajectory_command_topic:
             raise ValueError("trajectory_command_topic must not be empty")
+        if self.extrusion_schedule_prefix and not self.gcode_file:
+            raise ValueError("extrusion_schedule_prefix requires gcode_file")
+        if self.insert_stationary_extrusion_dwells and not (
+            self.gcode_file and self.extrusion_schedule_prefix
+        ):
+            raise ValueError(
+                "insert_stationary_extrusion_dwells requires BOTH gcode_file "
+                "and extrusion_schedule_prefix so each dwell is audited"
+            )
+        if (not math.isfinite(self.extrusion_scale_factor)
+                or self.extrusion_scale_factor <= 0.0):
+            raise ValueError("extrusion_scale_factor must be finite and > 0")
         for name, value in (
             ("print_speed_mm_s", self.print_speed_mm_s),
             ("print_speed_multiplier", self.print_speed_multiplier),
@@ -865,56 +931,38 @@ class AtomSlicerTrajectory(Node):
         if q.shape[0] < 2:
             raise ValueError("trajectory requires at least two states")
 
-        segment_velocity = np.zeros(
-            (q.shape[0] - 1, len(JOINT_NAMES)),
-            dtype=float,
+        # Vectorised over all 16k+ segments; equivalent to the former
+        # per-segment loop but fast enough for bounded iterative retiming.
+        h = np.diff(t)
+        if not np.all(np.isfinite(h)) or np.any(h <= 0.0):
+            raise ValueError("trajectory contains a non-positive segment duration")
+        h = h[:, None]
+        q0, q1 = q[:-1], q[1:]
+        v0, v1 = v[:-1], v[1:]
+
+        # Cubic Hermite derivative v(s) = a*s² + b*s + c, s in [0,1].
+        a = 6.0 * (q0 - q1) / h + 3.0 * (v0 + v1)
+        b = 6.0 * (q1 - q0) / h - 4.0 * v0 - 2.0 * v1
+        c = v0
+        segment_velocity = np.maximum(np.abs(v0), np.abs(v1))
+
+        has_vertex = np.abs(a) > 1e-14
+        vertex_s = np.zeros_like(a)
+        np.divide(-b, 2.0 * a, out=vertex_s, where=has_vertex)
+        valid_vertex = has_vertex & (vertex_s > 0.0) & (vertex_s < 1.0)
+        vertex_velocity = a * vertex_s**2 + b * vertex_s + c
+        segment_velocity = np.where(
+            valid_vertex,
+            np.maximum(segment_velocity, np.abs(vertex_velocity)),
+            segment_velocity,
         )
-        segment_acceleration = np.zeros_like(segment_velocity)
 
-        for index in range(q.shape[0] - 1):
-            h = float(t[index + 1] - t[index])
-            if not math.isfinite(h) or h <= 0.0:
-                raise ValueError(
-                    "trajectory contains a non-positive segment duration"
-                )
-
-            q0 = q[index]
-            q1 = q[index + 1]
-            v0 = v[index]
-            v1 = v[index + 1]
-
-            # v(s) = a*s^2 + b*s + c, s in [0, 1].
-            a = 6.0 * (q0 - q1) / h + 3.0 * (v0 + v1)
-            b = 6.0 * (q1 - q0) / h - 4.0 * v0 - 2.0 * v1
-            c = v0
-
-            velocity_max = np.maximum(np.abs(v0), np.abs(v1))
-
-            for joint_index in range(len(JOINT_NAMES)):
-                if abs(a[joint_index]) > 1e-14:
-                    s_vertex = -b[joint_index] / (
-                        2.0 * a[joint_index]
-                    )
-                    if 0.0 < s_vertex < 1.0:
-                        vertex_velocity = (
-                            a[joint_index] * s_vertex * s_vertex
-                            + b[joint_index] * s_vertex
-                            + c[joint_index]
-                        )
-                        velocity_max[joint_index] = max(
-                            velocity_max[joint_index],
-                            abs(vertex_velocity),
-                        )
-
-            # a_joint(s) = (2*a*s + b) / h, which is linear.
-            acceleration_start = b / h
-            acceleration_end = (2.0 * a + b) / h
-
-            segment_velocity[index] = velocity_max
-            segment_acceleration[index] = np.maximum(
-                np.abs(acceleration_start),
-                np.abs(acceleration_end),
-            )
+        # Acceleration is linear in s: extrema occur at the endpoints.
+        acceleration_start = b / h
+        acceleration_end = (2.0 * a + b) / h
+        segment_acceleration = np.maximum(
+            np.abs(acceleration_start), np.abs(acceleration_end)
+        )
 
         return segment_velocity, segment_acceleration
 
@@ -944,6 +992,8 @@ class AtomSlicerTrajectory(Node):
         initial_q: np.ndarray,
         joint_path: list[np.ndarray],
         tcp_transforms: list[np.ndarray],
+        segment_feedrates_mm_s: Optional[np.ndarray] = None,
+        minimum_stationary_segment_durations_s: Optional[np.ndarray] = None,
     ) -> TrajectoryTimingResult:
         """Create a smooth locally-retimed trajectory for the move_ur boundary.
 
@@ -953,15 +1003,13 @@ class AtomSlicerTrajectory(Node):
 
         with two additional safeguards required by the full AtomSlicer path:
 
-        1. a joint-velocity floor, and
-        2. exact validation of the cubic spline interpolation used by the
-           joint_trajectory_controller.
+        1. per-move G-code feedrates (when explicitly provided),
+        2. joint velocity limits, and
+        3. acceleration limits measured against the exact cubic interpolation
+           used by the joint_trajectory_controller.
 
-        If cubic interpolation would exceed a joint velocity limit, only that
-        segment and its immediate neighbours are lengthened.  Acceleration is
-        measured and reported, but is not used as a hard retiming constraint
-        because the current project does not yet have a validated physical
-        UR10e acceleration policy.
+        Each violating segment and its immediate neighbours are lengthened;
+        the geometric path and original legacy printing TF never change.
         """
         if not joint_path:
             raise ValueError(
@@ -1009,8 +1057,8 @@ class AtomSlicerTrajectory(Node):
             * self.joint_velocity_safety_factor
         )
 
-        # Acceleration limits are retained only for comparison/diagnostics.
-        # They are NOT used to accept/reject or retime the trajectory.
+        # Conservative, configurable software acceleration ceiling.
+        # This is a HARD retiming gate (not an OEM UR hardware limit).
         acceleration_reference = (
             self.joint_acceleration_limits_rad_s2
             * self.joint_acceleration_safety_factor
@@ -1052,8 +1100,34 @@ class AtomSlicerTrajectory(Node):
         )
 
         # --------------------------------------------------------------
-        # Printing segments
+        # Printing/travel segments
         # --------------------------------------------------------------
+        if segment_feedrates_mm_s is not None:
+            feedrates = np.asarray(segment_feedrates_mm_s, dtype=float)
+            if (
+                feedrates.shape != (q_print.shape[0] - 1,)
+                or not np.all(np.isfinite(feedrates))
+                or np.any(feedrates <= 0.0)
+            ):
+                raise ValueError("Invalid G-code feedrate vector for TCP segments")
+            segment_speed_limits_mm_s = np.minimum(
+                feedrates * self.print_speed_multiplier,
+                self.robot_cartesian_speed_limit_mm_s,
+            )
+        else:
+            segment_speed_limits_mm_s = np.full(
+                q_print.shape[0] - 1, effective_print_speed_mm_s, dtype=float
+            )
+        if minimum_stationary_segment_durations_s is None:
+            dwell_floors = np.zeros(q_print.shape[0] - 1, dtype=float)
+        else:
+            dwell_floors = np.asarray(
+                minimum_stationary_segment_durations_s, dtype=float
+            )
+            if (dwell_floors.shape != (q_print.shape[0] - 1,)
+                    or np.any(~np.isfinite(dwell_floors))
+                    or np.any(dwell_floors < 0.0)):
+                raise ValueError("Invalid stationary-dwell duration vector")
         cartesian_segment_distances_mm = np.zeros(
             max(0, q_print.shape[0] - 1),
             dtype=float,
@@ -1074,7 +1148,7 @@ class AtomSlicerTrajectory(Node):
             )
 
             dt_cartesian = (
-                distance_mm / effective_print_speed_mm_s
+                distance_mm / segment_speed_limits_mm_s[print_index - 1]
             )
 
             # Conservative initial joint-speed floor.  Exact cubic peak
@@ -1085,10 +1159,16 @@ class AtomSlicerTrajectory(Node):
                 )
             )
 
+            if dwell_floors[print_index - 1] > 0.0:
+                # A stationary extruder event may ONLY be inserted between two
+                # identical joint/TCP poses, never while the robot is moving.
+                if distance_mm > 1e-8 or float(np.max(delta_q)) > 1e-10:
+                    raise ValueError("Extrusion dwell is not stationary")
             duration = max(
                 dt_cartesian,
                 dt_joint,
                 self.min_segment_duration_sec,
+                float(dwell_floors[print_index - 1]),
             )
 
             if not math.isfinite(duration) or duration <= 0.0:
@@ -1103,10 +1183,19 @@ class AtomSlicerTrajectory(Node):
             ] = distance_mm
 
         initial_segment_durations = segment_durations.copy()
-        retimed_mask = np.zeros(
-            segment_durations.size,
-            dtype=bool,
+
+        # Conservative acceleration-aware starting times. At a stop or
+        # reversal, a cubic Hermite segment can reach 6*|delta_q|/dt².
+        # Preconditioning ALL segments prevents a slow-moving violation wave
+        # along very dense trajectories during local knot retiming.
+        delta_q_all = np.abs(np.diff(q_execution, axis=0))
+        acceleration_floor = np.max(
+            np.sqrt(6.0 * delta_q_all / acceleration_reference[None, :]),
+            axis=1,
         )
+        segment_durations = np.maximum(segment_durations, acceleration_floor)
+
+        retimed_mask = segment_durations > initial_segment_durations * (1.0 + 1e-12)
 
         final_velocities = None
         final_segment_velocity = None
@@ -1114,7 +1203,7 @@ class AtomSlicerTrajectory(Node):
         retiming_iterations = 0
 
         # --------------------------------------------------------------
-        # Stable local spline-velocity retiming.
+        # Stable local spline velocity + acceleration retiming.
         #
         # Knot velocities depend on BOTH adjacent segment durations.
         # Therefore when a segment violates a velocity limit, stretch the
@@ -1151,7 +1240,17 @@ class AtomSlicerTrajectory(Node):
                 axis=1,
             )
 
-            violating = velocity_ratio > (1.0 + 1e-6)
+            acceleration_ratio = np.max(
+                segment_acceleration / acceleration_reference[None, :],
+                axis=1,
+            )
+            # Velocity scales as 1/t; acceleration scales as 1/t².
+            # Recompute cubic knot derivatives after each local stretch.
+            required_scale = np.maximum(
+                velocity_ratio,
+                np.sqrt(acceleration_ratio),
+            )
+            violating = required_scale > (1.0 + 1e-6)
 
             if not np.any(violating):
                 final_velocities = velocities
@@ -1161,20 +1260,19 @@ class AtomSlicerTrajectory(Node):
                 break
 
             if iteration >= self.retiming_max_iterations:
-                worst_segment = int(
-                    np.argmax(velocity_ratio)
-                )
+                worst_segment = int(np.argmax(required_scale))
                 raise RuntimeError(
-                    "Joint-velocity retiming did not converge within "
+                    "Joint velocity/acceleration retiming did not converge within "
                     f"{self.retiming_max_iterations} iterations; "
                     f"worst segment={worst_segment}, "
-                    f"velocity ratio={velocity_ratio[worst_segment]:.4f}"
+                    f"velocity ratio={velocity_ratio[worst_segment]:.4f}, "
+                    f"acceleration ratio={acceleration_ratio[worst_segment]:.4f}. "
+                    "No trajectory was published."
                 )
 
             direct_scale = np.ones_like(velocity_ratio)
             direct_scale[violating] = (
-                velocity_ratio[violating]
-                * self.retiming_margin
+                required_scale[violating] * self.retiming_margin
             )
 
             # Expand each correction one segment in both directions because
@@ -1219,13 +1317,10 @@ class AtomSlicerTrajectory(Node):
             axis=0,
         )
 
-        if np.any(
-            max_velocity
-            > velocity_limits * (1.0 + 1e-6)
-        ):
-            raise RuntimeError(
-                "Local retiming failed to satisfy joint velocity limits"
-            )
+        if np.any(max_velocity > velocity_limits * (1.0 + 1e-6)):
+            raise RuntimeError("Local retiming failed joint velocity limits")
+        if np.any(max_acceleration > acceleration_reference * (1.0 + 1e-6)):
+            raise RuntimeError("Local retiming failed joint acceleration limits")
 
         if times[-1] > MAX_ROS_DURATION_SECONDS:
             raise RuntimeError(
@@ -1290,21 +1385,9 @@ class AtomSlicerTrajectory(Node):
             where=initial_segment_durations > 0.0,
         )
 
-        # Acceleration-reference exceedance is diagnostic only.  This makes it
-        # explicit in logs without imposing an arbitrary physical constraint.
-        acceleration_reference_ratio = np.divide(
-            max_acceleration,
-            acceleration_reference,
-            out=np.zeros_like(max_acceleration),
-            where=acceleration_reference > 0.0,
+        maximum_acceleration_ratio = float(
+            np.max(max_acceleration / acceleration_reference)
         )
-
-        if np.any(acceleration_reference_ratio > 1.0):
-            self.get_logger().warn(
-                "Cubic spline peak acceleration exceeds the current software "
-                "reference on at least one joint. This is diagnostic only; "
-                "the reference is not a validated UR10e hardware limit."
-            )
 
         return TrajectoryTimingResult(
             trajectory=trajectory,
@@ -1333,6 +1416,57 @@ class AtomSlicerTrajectory(Node):
             max_local_time_scale=float(
                 np.max(local_scale)
             ),
+            max_joint_accel_limit_ratio=maximum_acceleration_ratio,
+            feedrate_mode=(
+                "G-code per move" if segment_feedrates_mm_s is not None else "uniform"
+            ),
+            min_segment_speed_target_mm_s=(
+                float(np.min(segment_speed_limits_mm_s))
+                if segment_speed_limits_mm_s.size else effective_print_speed_mm_s
+            ),
+            max_segment_speed_target_mm_s=(
+                float(np.max(segment_speed_limits_mm_s))
+                if segment_speed_limits_mm_s.size else effective_print_speed_mm_s
+            ),
+        )
+
+    def _export_joint_trajectory_csv(self, trajectory: JointTrajectory) -> None:
+        """Export every computed joint position/velocity for offline auditing.
+
+        This CSV has no transport side effect and cannot actuate hardware.
+        It is intentionally independent of the execution boundary.  A
+        previous audit is not silently overwritten by a partial write.
+        """
+        if not self.joint_trajectory_preview_csv:
+            return
+        path = Path(self.joint_trajectory_preview_csv).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        names = list(JOINT_NAMES)
+        try:
+            with temporary.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["time_s", *[f"q_{n}_rad" for n in names],
+                                 *[f"dq_{n}_rad_s" for n in names]])
+                previous = -1.0
+                for index, point in enumerate(trajectory.points):
+                    if len(point.positions) != 6 or len(point.velocities) != 6:
+                        raise ValueError(f"Malformed trajectory point {index}")
+                    timestamp = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+                    if (not math.isfinite(timestamp) or timestamp <= previous
+                            or not np.all(np.isfinite(point.positions))
+                            or not np.all(np.isfinite(point.velocities))):
+                        raise ValueError(f"Invalid trajectory point {index}")
+                    writer.writerow([f"{timestamp:.9f}",
+                                     *[f"{v:.12f}" for v in point.positions],
+                                     *[f"{v:.12f}" for v in point.velocities]])
+                    previous = timestamp
+            temporary.replace(path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        self.get_logger().info(
+            f"OFFLINE joint trajectory exported: {path} ({len(trajectory.points)} points)"
         )
 
     def _log_trajectory_summary(
@@ -1347,17 +1481,21 @@ class AtomSlicerTrajectory(Node):
             f"Trajectory points:              {len(timing.trajectory.points)}"
         )
         self.get_logger().info(
-            f"Requested print speed:          {self.print_speed_mm_s:.3f} mm/s"
+            f"Uniform-speed fallback:        {self.print_speed_mm_s:.3f} mm/s"
         )
         self.get_logger().info(
             f"Speed multiplier:               {self.print_speed_multiplier:.3f}"
         )
         self.get_logger().info(
-            "Effective speed target:         "
-            f"{timing.effective_print_speed_mm_s:.3f} mm/s"
+            f"Feedrate mode:                  {timing.feedrate_mode}"
         )
         self.get_logger().info(
-            "Maximum achieved segment speed: "
+            "Feedrate target range:         "
+            f"{timing.min_segment_speed_target_mm_s:.3f} -> "
+            f"{timing.max_segment_speed_target_mm_s:.3f} mm/s"
+        )
+        self.get_logger().info(
+            "Maximum segment-average speed:  "
             f"{timing.max_cartesian_speed_mm_s:.3f} mm/s"
         )
         self.get_logger().info(
@@ -1376,7 +1514,7 @@ class AtomSlicerTrajectory(Node):
             f"Total trajectory time:          {timing.total_time_sec:.3f} s"
         )
         self.get_logger().info(
-            "Print segment dt range:         "
+            "Motion segment dt range:        "
             f"{timing.min_print_segment_duration_sec:.6f} -> "
             f"{timing.max_print_segment_duration_sec:.6f} s"
         )
@@ -1391,7 +1529,7 @@ class AtomSlicerTrajectory(Node):
             )
         )
         self.get_logger().info(
-            "Peak joint accel [rad/s^2, diagnostic]: "
+            "Peak joint accel [rad/s^2, enforced software limit]: "
             + ", ".join(
                 f"{name}={value:.4f}"
                 for name, value in zip(
@@ -1399,6 +1537,10 @@ class AtomSlicerTrajectory(Node):
                     timing.max_joint_acceleration_rad_s2,
                 )
             )
+        )
+        self.get_logger().info(
+            "Maximum accel / allowed ratio:  "
+            f"{timing.max_joint_accel_limit_ratio:.4f}"
         )
         self.get_logger().info(
             "Execution boundary topic:       "
@@ -1873,9 +2015,32 @@ class AtomSlicerTrajectory(Node):
             raise RuntimeError("No poses selected for analysis")
 
         self.get_logger().info(
-            f"Starting UR10e reachability analysis for {len(source_indices)} of "
+            f"Starting {self.robot_model.upper()} reachability analysis for {len(source_indices)} of "
             f"{len(msg.poses)} TCP poses ({msg.header.frame_id} -> {self.base_frame})."
         )
+        segment_feedrates_mm_s: Optional[np.ndarray] = None
+        motion_timing = None
+        if self.gcode_file:
+            if msg.header.frame_id != "print_frame":
+                raise ValueError(
+                    "G-code feedrate mapping requires original print_frame poses"
+                )
+            source_positions_m = np.asarray(
+                [[p.position.x, p.position.y, p.position.z] for p in msg.poses],
+                dtype=float,
+            )
+            motion_timing = load_motion_timing(
+                self.gcode_file, source_positions_m
+            )
+            segment_feedrates_mm_s = motion_timing.segment_feedrates_mm_s
+            self.get_logger().info(
+                "G-code motion timing verified: "
+                f"{len(segment_feedrates_mm_s)} inter-pose segments, "
+                f"{motion_timing.deposition_waypoints} deposition and "
+                f"{motion_timing.travel_waypoints} travel poses; "
+                f"max XY/Z alignment error "
+                f"{motion_timing.max_alignment_error_m * 1000:.6f} mm."
+            )
 
         start_time = time.perf_counter()
         initial_q = self.current_q.copy()
@@ -2121,12 +2286,69 @@ class AtomSlicerTrajectory(Node):
                         f"{self.start_state_tolerance_rad:.6f} rad."
                     )
                 else:
+                    # The original pose stream and its IK results remain
+                    # unchanged. Duplicates are added only to the joint motion
+                    # timeline after all original poses have passed validation.
+                    dwell_plan = None
+                    timed_q_path = self.reachable_joint_solutions
+                    timed_tcp_path = reachable_tcp_transforms
+                    timed_feedrates = segment_feedrates_mm_s
+                    dwell_duration_floors = None
+                    if self.insert_stationary_extrusion_dwells:
+                        assert motion_timing is not None
+                        dwell_plan = insert_stationary_dwells(
+                            np.asarray(self.reachable_joint_solutions, dtype=float),
+                            reachable_tcp_transforms,
+                            motion_timing,
+                        )
+                        timed_q_path = list(dwell_plan.joint_positions)
+                        timed_tcp_path = dwell_plan.tcp_transforms
+                        timed_feedrates = dwell_plan.feedrates_mm_s
+                        dwell_duration_floors = (
+                            dwell_plan.minimum_segment_durations_s
+                        )
+                        self.get_logger().info(
+                            "Inserted %d stationary prime/retract dwell points "
+                            "into robot motion timeline (NO stepper control)."
+                            % len(dwell_plan.dwells)
+                        )
+
                     timing_result = self._build_timed_joint_trajectory(
                         initial_q,
-                        self.reachable_joint_solutions,
-                        reachable_tcp_transforms,
+                        timed_q_path,
+                        timed_tcp_path,
+                        segment_feedrates_mm_s=timed_feedrates,
+                        minimum_stationary_segment_durations_s=dwell_duration_floors,
                     )
                     self.generated_trajectory = timing_result.trajectory
+                    self._export_joint_trajectory_csv(timing_result.trajectory)
+
+                    if self.extrusion_schedule_prefix:
+                        assert motion_timing is not None
+                        point_times = np.array([
+                            p.time_from_start.sec + p.time_from_start.nanosec * 1e-9
+                            for p in timing_result.trajectory.points
+                        ], dtype=float)
+                        report = export_extrusion_schedule(
+                            self.extrusion_schedule_prefix,
+                            self.gcode_file,
+                            motion_timing,
+                            point_times,
+                            extrusion_scale_factor=self.extrusion_scale_factor,
+                            dwell_plan=dwell_plan,
+                        )
+                        self.get_logger().info(
+                            "Preview-only extrusion report exported: "
+                            f"{report['deposition_segments']} deposition, "
+                            f"{report['travel_segments']} travel; "
+                            f"{report['extrusion_only_events_scheduled']} "
+                            "stationary events scheduled, "
+                            f"{report['extrusion_only_events_unscheduled']} "
+                            "UNSCHEDULED; "
+                            f"filament={report['deposition_filament_mm']:.3f} mm, "
+                            f"peak deposition motor={report['peak_deposition_stepper_steps_s']:.1f} steps/s. "
+                            "NO motor commands published."
+                        )
 
                     if self.publish_joint_trajectory:
                         self.trajectory_command_pub.publish(
@@ -2159,7 +2381,7 @@ class AtomSlicerTrajectory(Node):
         percentage = 100.0 * reachable / total
 
         self.get_logger().info("=" * 68)
-        self.get_logger().info("UR10e ATOMSLICER REACHABILITY SUMMARY")
+        self.get_logger().info(f"{self.robot_model.upper()} ATOMSLICER REACHABILITY SUMMARY")
         self.get_logger().info(f"Input TCP poses selected:      {total}")
         self.get_logger().info(f"Reachable:                     {reachable}")
         self.get_logger().info(f"Unreachable:                   {unreachable}")

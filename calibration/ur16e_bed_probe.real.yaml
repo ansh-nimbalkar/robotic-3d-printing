@@ -1,0 +1,57 @@
+# TEMPLATE ONLY — NOT REAL MEASUREMENTS. Replace every null with a measured value.
+# Grid below matches AxisForge example for a 235 x 235 mm bed; edit to match YOUR bed.
+# Do NOT change approval flags until the nozzle offset and touch measurements have been verified.
+description: "UR16e nozzle-tip paper-touch measurements in controller base coordinates (mm)"
+stamp: ""  # fill with actual measurement date/time
+robot_type: ur16e
+reference_frame: base  # NOT base_link
+robot_calibration_hash: calib_912036121568766846
+paper_thickness_mm: 0.1  # replace with actual paper/shim gauge
+nozzle_tip_verified: false
+measurement_approved: false
+points:
+  - point: 1
+    grid_xy: [30, 30]
+    gcode_xy: [30, 30]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 2
+    grid_xy: [117.5, 30]
+    gcode_xy: [117.5, 30]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 3
+    grid_xy: [205, 30]
+    gcode_xy: [205, 30]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 4
+    grid_xy: [205, 117.5]
+    gcode_xy: [205, 117.5]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 5
+    grid_xy: [117.5, 117.5]
+    gcode_xy: [117.5, 117.5]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 6
+    grid_xy: [30, 117.5]
+    gcode_xy: [30, 117.5]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 7
+    grid_xy: [30, 205]
+    gcode_xy: [30, 205]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 8
+    grid_xy: [117.5, 205]
+    gcode_xy: [117.5, 205]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)
+  - point: 9
+    grid_xy: [205, 205]
+    gcode_xy: [205, 205]  # only if physically corresponding to this bed coordinate
+    nozzle_base_mm: [null, null, null]  # measured NOZZLE TIP in base, not tool0
+    bed_z_mm: null  # measured nozzle Z minus paper thickness (mm)

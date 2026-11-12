@@ -1,12 +1,17 @@
 import math
 import sys
+import time
 from typing import Optional, Sequence
+
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
+from rclpy.action import ActionClient
 
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float32, Float32MultiArray, String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -67,8 +72,26 @@ class URcontrol(Node):
             "/ur10e/target_joint_trajectory",
         )
         self.declare_parameter("accept_joint_trajectory_commands", False)
+        # Opt-in action feedback for a multi-point AtomSlicer trajectory. The
+        # original single-pose topic interface remains unchanged.
+        self.declare_parameter("use_controller_action", False)
+        self.declare_parameter("controller_action_name", "")
+        # UR16e lab commissioning only: limited joint-space goals.
+        # This is NOT an UR16e Cartesian IK or AtomSlicer trajectory planner.
+        self.declare_parameter("ur16e_lab_max_joint_delta_rad", 0.017453292519943295)
 
         self.ur_type = self.get_parameter("ur_type").value
+        self.ur16e_joint_only = str(self.ur_type).strip().lower() == "ur16e"
+        self.robot_topic_prefix = "/ur16e" if self.ur16e_joint_only else "/ur10e"
+        if str(self.ur_type).strip().lower() not in ("ur10e", "ur16e"):
+            raise ValueError(f"Unsupported ur_type: {self.ur_type}")
+        self.ur16e_lab_max_joint_delta_rad = float(
+            self.get_parameter("ur16e_lab_max_joint_delta_rad").value
+        )
+        if self.ur16e_joint_only and not (
+            0.0 < self.ur16e_lab_max_joint_delta_rad <= 0.02
+        ):
+            raise ValueError("UR16e lab joint delta limit must be in (0, 0.02] rad")
         self.duration = float(self.get_parameter("default_duration").value)
         self.joint_tolerance = float(self.get_parameter("joint_tolerance").value)
         self.controller_topic = self.get_parameter("controller_topic").value
@@ -78,6 +101,32 @@ class URcontrol(Node):
         self.accept_joint_trajectory_commands = bool(
             self.get_parameter("accept_joint_trajectory_commands").value
         )
+        self.use_controller_action = bool(
+            self.get_parameter("use_controller_action").value
+        )
+        action_override = str(
+            self.get_parameter("controller_action_name").value
+        ).strip()
+        # For the existing driver topic /<controller>/joint_trajectory, the
+        # corresponding FollowJointTrajectory action is /<controller>/follow_joint_trajectory.
+        if not self.controller_topic.endswith("/joint_trajectory"):
+            if self.use_controller_action and not action_override:
+                raise ValueError(
+                    "controller_topic must end in /joint_trajectory or "
+                    "controller_action_name must be set explicitly"
+                )
+        self.controller_action_name = action_override or (
+            self.controller_topic.rsplit("/", 1)[0] + "/follow_joint_trajectory"
+        )
+        if self.use_controller_action and not self.accept_joint_trajectory_commands:
+            raise ValueError(
+                "use_controller_action requires accept_joint_trajectory_commands:=true"
+            )
+        if self.ur16e_joint_only:
+            if not (self.use_controller_action and self.accept_joint_trajectory_commands):
+                raise ValueError("UR16e commissioning requires opt-in action-backed trajectory input")
+            if self.trajectory_command_topic.startswith("/ur10e/"):
+                raise ValueError("UR16e requires a separate /ur16e/ trajectory command topic")
 
         if not self._is_valid_duration(self.duration):
             raise ValueError("default_duration must be finite and greater than zero")
@@ -95,6 +144,18 @@ class URcontrol(Node):
         self.is_moving = False
         self.target_q: Optional[np.ndarray] = None
         self.has_joint_state = False
+        self.current_q = None
+        self.joint_state_received_monotonic = None
+        self.current_joint_velocities = None
+        # Action state is separate from the original final-joint-tolerance
+        # heuristic. Goal acceptance, result and cancellation are authoritative
+        # for this optional multi-point execution mode.
+        self._action_pending = False
+        self._active_action_goal = None
+        self._cancel_requested = False
+        self._action_goal_duration_sec = 0.0
+        self._action_last_log_ns = None
+        self._action_target_q = None
 
         self.toggle_log = True
         self.shutdown_requested = False
@@ -107,24 +168,25 @@ class URcontrol(Node):
         # One source of truth is shared with the AtomSlicer reachability and
         # trajectory-planning nodes.  Keep a second model instance for the
         # legacy FK/reporting state so command-side IK cannot mutate it.
-        if str(self.ur_type).strip().lower() != "ur10e":
-            raise ValueError(
-                f"Unsupported ur_type '{self.ur_type}'. "
-                "This implementation currently supports UR10e only."
+        self.kinematics = None
+        self.robot_DH = None
+        self.robot = None
+        if self.ur16e_joint_only:
+            self.get_logger().warn(
+                "UR16e JOINT-ONLY COMMISSIONING MODE. UR10e FK/IK and legacy Cartesian "
+                "commands are disabled. Only short live-state action goals are allowed."
             )
-
-        self.kinematics = UR10eKinematics()
-        self.robot_DH = self.kinematics.robot
-        self.robot = UR10eKinematics.create_model()
-
-        initial_q = np.asarray(self.robot_DH.q, dtype=float).copy()
-        self.robot.q = initial_q.copy()
-        self.robot_DH.q = initial_q.copy()
-
-        self.get_logger().info(
-            "Using shared nominal UR10e DH kinematics from Universal Robots "
-            "manufacturer parameters."
-        )
+        else:
+            self.kinematics = UR10eKinematics()
+            self.robot_DH = self.kinematics.robot
+            self.robot = UR10eKinematics.create_model()
+            initial_q = np.asarray(self.robot_DH.q, dtype=float).copy()
+            self.robot.q = initial_q.copy()
+            self.robot_DH.q = initial_q.copy()
+            self.get_logger().info(
+                "Using shared nominal UR10e DH kinematics from Universal Robots "
+                "manufacturer parameters."
+            )
 
         # ------------------------------------------------------------------
         # Subscribers - legacy interfaces remain unchanged
@@ -141,18 +203,16 @@ class URcontrol(Node):
             self.get_current_joint_states,
             BEST_EFFORT_QOS,
         )
-        self.xyz_pose_sub = self.create_subscription(
-            Twist,
-            "/ur10e/point_pose",
-            self.get_XYZ_pos,
-            RELIABLE_QOS,
-        )
-        self.joint_pose_sub = self.create_subscription(
-            Float32MultiArray,
-            "/ur10e/target_joint_pose",
-            self.get_joint_pos,
-            10,
-        )
+        # UR16e must not accept legacy UR10e Cartesian/single-joint target inputs.
+        self.xyz_pose_sub = None
+        self.joint_pose_sub = None
+        if not self.ur16e_joint_only:
+            self.xyz_pose_sub = self.create_subscription(
+                Twist, "/ur10e/point_pose", self.get_XYZ_pos, RELIABLE_QOS
+            )
+            self.joint_pose_sub = self.create_subscription(
+                Float32MultiArray, "/ur10e/target_joint_pose", self.get_joint_pos, 10
+            )
         self.toggle_log_sub = self.create_subscription(
             Bool,
             "/kb/toggle_log",
@@ -192,29 +252,62 @@ class URcontrol(Node):
         )
         self.goal_pub_ = self.create_publisher(
             Float32MultiArray,
-            "/ur10e/joint_goal",
+            f"{self.robot_topic_prefix}/joint_goal",
             10,
         )
         self.calc_pose_pub_ = self.create_publisher(
             Float32MultiArray,
-            "/ur10e/calculated_xyz",
+            f"{self.robot_topic_prefix}/calculated_xyz",
             10,
         )
         self.robot_info_pub_ = self.create_publisher(
             String,
-            "/ur10e/robot_log",
+            f"{self.robot_topic_prefix}/robot_log",
             10,
         )
         self.is_moving_pub_ = self.create_publisher(
             Bool,
-            "/ur10e/is_moving",
+            f"{self.robot_topic_prefix}/is_moving",
             10,
         )
 
         # Preserve the existing publication rates to avoid changing the legacy
         # G-code interpreter behaviour in this integration step.
-        self.log_timer = self.create_timer(0.005, self.send_log_data)
+        self.log_timer = (
+            None if self.ur16e_joint_only
+            else self.create_timer(0.005, self.send_log_data)
+        )
         self.is_moving_timer = self.create_timer(0.002, self.publish_is_moving)
+        self.execution_status_pub_ = self.create_publisher(
+            String,
+            f"{self.robot_topic_prefix}/atomslicer_execution_status",
+            QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
+        )
+        self.execution_progress_pub_ = self.create_publisher(
+            Float32, f"{self.robot_topic_prefix}/atomslicer_execution_progress_sec", 10
+        )
+        self._controller_action_client = None
+        self._cancel_action_sub = None
+        if self.use_controller_action:
+            self._controller_action_client = ActionClient(
+                self, FollowJointTrajectory, self.controller_action_name
+            )
+            self._cancel_action_sub = self.create_subscription(
+                Bool,
+                f"{self.robot_topic_prefix}/cancel_atomslicer_trajectory",
+                self._cancel_action_callback,
+                RELIABLE_QOS,
+            )
+            self.get_logger().warn(
+                "AtomSlicer multi-point action mode ENABLED: "
+                f"{self.controller_action_name}. No extrusion is commanded."
+            )
+        self._publish_execution_status("IDLE")
 
     # ----------------------------------------------------------------------
     # Generic validation helpers
@@ -253,7 +346,47 @@ class URcontrol(Node):
         return UR10eKinematics.validate_joint_vector(q)
 
     def _joint_limits_satisfied(self, q: np.ndarray) -> bool:
+        if self.ur16e_joint_only:
+            # Nominal +/-360-degree guard, additionally subject to the real
+            # controller and URDF's physical joint limits.
+            return bool(np.all(np.isfinite(q)) and np.all(np.abs(q) <= 2 * math.pi))
         return self.kinematics.joint_limits_satisfied(q)
+
+    def _ur16e_lab_trajectory_ok(self, trajectory: JointTrajectory) -> bool:
+        """Only permit a tiny, slow command from a fresh physical joint state."""
+        if not self.ur16e_joint_only:
+            return True
+        if (not self.has_joint_state or self.current_q is None or
+                self.joint_state_received_monotonic is None or
+                time.monotonic() - self.joint_state_received_monotonic > 0.5):
+            self.get_logger().error("UR16e LAB: no fresh, complete /joint_states; rejected")
+            return False
+        if not 1 <= len(trajectory.points) <= 3:
+            self.get_logger().error("UR16e LAB: only 1-3 trajectory points allowed")
+            return False
+        durations = [self._duration_to_seconds(p.time_from_start) for p in trajectory.points]
+        if durations[0] < 1.0 or durations[-1] > 15.0:
+            self.get_logger().error("UR16e LAB: first point >=1s and final <=15s required")
+            return False
+        if np.max(np.abs(np.asarray(trajectory.points[0].positions) - self.current_q)) > 0.005:
+            self.get_logger().error("UR16e LAB: first goal must match current joint state")
+            return False
+        q_previous = self.current_q
+        t_previous = 0.0
+        for point in trajectory.points:
+            q = np.asarray(point.positions, dtype=float)
+            if np.max(np.abs(q - self.current_q)) > self.ur16e_lab_max_joint_delta_rad:
+                self.get_logger().error("UR16e LAB: proposed movement exceeds joint delta guard")
+                return False
+            if point.velocities and np.max(np.abs(point.velocities)) > 1e-9:
+                self.get_logger().error("UR16e LAB: nonzero waypoint velocity forbidden")
+                return False
+            t = self._duration_to_seconds(point.time_from_start)
+            if np.max(np.abs(q - q_previous)) / (t - t_previous) > 0.01:
+                self.get_logger().error("UR16e LAB: requested average joint rate too high")
+                return False
+            q_previous, t_previous = q, t
+        return True
 
     # ----------------------------------------------------------------------
     # Existing keyboard / lifecycle callbacks
@@ -268,6 +401,8 @@ class URcontrol(Node):
         if self.shutdown_timer is not None:
             return
 
+        if self._action_pending or self._active_action_goal is not None:
+            self._request_action_cancel("shutdown requested")
         self.get_logger().info(
             f"Received shutdown signal. Exiting in {self.shutdown_delay} seconds."
         )
@@ -328,11 +463,24 @@ class URcontrol(Node):
             )
             return
 
-        self.robot.q = q.copy()
-        self.robot_DH.q = q.copy()
+        self.current_q = q.copy()
+        self.current_joint_velocities = None
+        if len(data.velocity) == len(data.name):
+            joint_velocities = dict(zip(data.name, data.velocity))
+            v = np.asarray([joint_velocities[n] for n in JOINT_NAMES], dtype=float)
+            if np.all(np.isfinite(v)):
+                self.current_joint_velocities = v
+        self.joint_state_received_monotonic = time.monotonic()
         self.has_joint_state = True
+        if not self.ur16e_joint_only:
+            self.robot.q = q.copy()
+            self.robot_DH.q = q.copy()
+            self.calculate_current_xyz()
 
-        self.calculate_current_xyz()
+        # Action completion cannot be inferred from joint tolerance alone.
+        # Wait for the controller's explicit result in action mode.
+        if self._action_pending or self._active_action_goal is not None:
+            return
 
         if self.is_moving and self.target_q is not None:
             error = float(np.linalg.norm(q - self.target_q))
@@ -348,6 +496,8 @@ class URcontrol(Node):
 
     def calculate_current_xyz(self):
         """Publish current end-effector translation in millimetres."""
+        if self.ur16e_joint_only:
+            return  # No UR16e FK model has been installed here.
         try:
             translation = np.asarray(self.robot.fkine(self.robot.q).t, dtype=float)
         except Exception as exc:  # RTB model errors should not kill the ROS node.
@@ -365,6 +515,9 @@ class URcontrol(Node):
         self.calc_pose_pub_.publish(pose_msg)
 
     def get_joint_pos(self, data):
+        if self.ur16e_joint_only:
+            self.get_logger().error("UR16e LAB: legacy UR10e joint interface disabled")
+            return
         q_degrees = self._validate_joint_vector(data.data)
         if q_degrees is None:
             self.get_logger().error(
@@ -384,6 +537,9 @@ class URcontrol(Node):
         self.move_robot(np.deg2rad(q_degrees))
 
     def get_XYZ_pos(self, data):
+        if self.ur16e_joint_only:
+            self.get_logger().error("UR16e LAB: legacy UR10e Cartesian IK disabled")
+            return
         if not all(
             math.isfinite(value)
             for value in (
@@ -442,6 +598,9 @@ class URcontrol(Node):
     # Single-point execution - legacy behaviour preserved
     # ----------------------------------------------------------------------
     def move_robot(self, q):
+        if self.ur16e_joint_only:
+            self.get_logger().error("UR16e LAB: legacy single-pose interface disabled")
+            return False
         q_array = self._validate_joint_vector(q)
         if q_array is None:
             self.get_logger().error(
@@ -467,7 +626,8 @@ class URcontrol(Node):
         self._set_ros_duration(point.time_from_start, self.duration)
         trajectory.points = [point]
 
-        self._publish_validated_trajectory(trajectory)
+        if not self._publish_validated_trajectory(trajectory):
+            return False
 
         if self.toggle_log:
             print(f"SENT ROBOT:\n---\nDuration: {self.duration}s")
@@ -486,12 +646,25 @@ class URcontrol(Node):
         trajectory = self._normalise_joint_trajectory(msg)
         if trajectory is None:
             return
+        if not self._ur16e_lab_trajectory_ok(trajectory):
+            return
 
-        self._publish_validated_trajectory(trajectory)
-        self.get_logger().info(
-            "Forwarded validated multi-point trajectory with "
-            f"{len(trajectory.points)} points to the UR controller."
-        )
+        if self._action_pending or self._active_action_goal is not None:
+            self.get_logger().error(
+                "Rejected new multi-point trajectory: a controller action "
+                "goal is pending or active."
+            )
+            return
+
+        if self.use_controller_action:
+            self._send_controller_action(trajectory)
+            return
+
+        if self._publish_validated_trajectory(trajectory):
+            self.get_logger().info(
+                "Forwarded validated multi-point trajectory with "
+                f"{len(trajectory.points)} points to the UR controller."
+            )
 
     def _normalise_joint_trajectory(
         self,
@@ -612,8 +785,13 @@ class URcontrol(Node):
 
         return normalised
 
-    def _publish_validated_trajectory(self, trajectory: JointTrajectory) -> None:
+    def _publish_validated_trajectory(self, trajectory: JointTrajectory) -> bool:
         """Publish an already-validated trajectory and update node state."""
+        if self._action_pending or self._active_action_goal is not None:
+            self.get_logger().error(
+                "Rejected legacy topic command while AtomSlicer action is active."
+            )
+            return False
         final_q = np.asarray(trajectory.points[-1].positions, dtype=float)
         self.target_q = final_q.copy()
         self.is_moving = True
@@ -629,6 +807,181 @@ class URcontrol(Node):
             self.get_logger().info(
                 "New trajectory command published; robot marked as moving."
             )
+        return True
+
+    # ----------------------------------------------------------------------
+    # Optional action-backed multi-point execution. Never drives extrusion.
+    # ----------------------------------------------------------------------
+    def _publish_execution_status(self, text: str) -> None:
+        msg = String()
+        msg.data = text
+        self.execution_status_pub_.publish(msg)
+
+    def _send_controller_action(self, trajectory: JointTrajectory) -> None:
+        """Send once, with acceptance and result feedback instead of topic fire-and-forget."""
+        if self._action_pending or self._active_action_goal is not None:
+            self.get_logger().error("Rejected duplicate action trajectory.")
+            return
+        if not self._controller_action_client.wait_for_server(timeout_sec=0.0):
+            self.get_logger().error(
+                f"Controller action {self.controller_action_name} unavailable; "
+                "trajectory NOT sent. Check the active controller first."
+            )
+            self._publish_execution_status("REJECTED_ACTION_SERVER_UNAVAILABLE")
+            return
+
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        self._action_goal_duration_sec = self._duration_to_seconds(
+            trajectory.points[-1].time_from_start
+        )
+        self._action_target_q = np.asarray(
+            trajectory.points[-1].positions, dtype=float
+        ).copy()
+        self._action_pending = True
+        self._cancel_requested = False
+        self._action_last_log_ns = None
+        self._publish_execution_status("WAITING_FOR_CONTROLLER_ACCEPTANCE")
+        try:
+            future = self._controller_action_client.send_goal_async(
+                goal, feedback_callback=self._on_controller_action_feedback
+            )
+            future.add_done_callback(self._on_controller_action_response)
+        except Exception as exc:
+            self._action_pending = False
+            self._action_target_q = None
+            self._publish_execution_status("ERROR_SENDING_GOAL")
+            self.get_logger().error(f"Failed to send trajectory action goal: {exc}")
+
+    def _on_controller_action_response(self, future) -> None:
+        self._action_pending = False
+        try:
+            handle = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"Controller action acceptance failed: {exc}")
+            self._publish_execution_status("ERROR_ACCEPTING_GOAL")
+            self._action_target_q = None
+            self._cancel_requested = False
+            return
+        if not handle.accepted:
+            self.get_logger().error("Controller REJECTED AtomSlicer trajectory goal.")
+            self._publish_execution_status("REJECTED_BY_CONTROLLER")
+            self._action_target_q = None
+            self._cancel_requested = False
+            return
+
+        self._active_action_goal = handle
+        self.is_moving = True
+        # Preserve the original execution boundary's final-joint-goal topic,
+        # but publish it only once the controller has accepted the action.
+        self.target_q = self._action_target_q.copy()
+        goal_msg = Float32MultiArray()
+        goal_msg.data = self.target_q.tolist()
+        self.goal_pub_.publish(goal_msg)
+        self.get_logger().info(
+            "Controller ACCEPTED AtomSlicer trajectory; "
+            f"planned duration={self._action_goal_duration_sec:.3f} s."
+        )
+        self._publish_execution_status("ACTIVE")
+        try:
+            result_future = handle.get_result_async()
+            result_future.add_done_callback(self._on_controller_action_result)
+        except Exception as exc:
+            self.get_logger().error(
+                f"Cannot monitor accepted trajectory action: {exc}. "
+                "Requesting cancellation."
+            )
+            self._request_action_cancel("result monitoring unavailable")
+            return
+        if self._cancel_requested:
+            self._cancel_requested = False
+            self._request_action_cancel("cancel requested before goal acceptance")
+
+    def _on_controller_action_feedback(self, feedback_msg) -> None:
+        if self._active_action_goal is None:
+            return
+        feedback = feedback_msg.feedback
+        # This is controller feedback, NOT permission to actuate the motor.
+        elapsed_s = self._duration_to_seconds(feedback.desired.time_from_start)
+        if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
+            return
+        msg = Float32()
+        msg.data = float(elapsed_s)
+        self.execution_progress_pub_.publish(msg)
+        now_ns = self.get_clock().now().nanoseconds
+        if (self._action_last_log_ns is None or
+                now_ns - self._action_last_log_ns >= 15_000_000_000):
+            self._action_last_log_ns = now_ns
+            self.get_logger().info(
+                "Controller feedback: desired trajectory time "
+                f"{elapsed_s:.2f}/{self._action_goal_duration_sec:.2f} s "
+                "(diagnostic only; no extrusion)."
+            )
+
+    def _on_controller_action_result(self, future) -> None:
+        try:
+            wrapped = future.result()
+            status = wrapped.status
+            error_code = wrapped.result.error_code
+            error_text = wrapped.result.error_string
+        except Exception as exc:
+            status = None
+            error_code = None
+            error_text = str(exc)
+
+        self._active_action_goal = None
+        self._action_pending = False
+        self._cancel_requested = False
+        self.is_moving = False
+        self.target_q = None
+        self._action_target_q = None
+        if (status == GoalStatus.STATUS_SUCCEEDED and
+                error_code == FollowJointTrajectory.Result.SUCCESSFUL):
+            self.get_logger().info("Controller confirmed AtomSlicer trajectory SUCCEEDED.")
+            self._publish_execution_status("SUCCEEDED")
+        elif status == GoalStatus.STATUS_CANCELED:
+            self.get_logger().warn("Controller reported AtomSlicer trajectory CANCELED.")
+            self._publish_execution_status("CANCELED")
+        else:
+            self.get_logger().error(
+                "Controller trajectory did not succeed: "
+                f"status={status}, error_code={error_code}, detail={error_text}"
+            )
+            self._publish_execution_status("FAILED")
+
+    def _cancel_action_callback(self, msg: Bool) -> None:
+        if msg.data:
+            self._request_action_cancel("ROS cancellation request")
+
+    def _request_action_cancel(self, reason: str) -> None:
+        if not self.use_controller_action:
+            return
+        if self._active_action_goal is None:
+            if self._action_pending:
+                self._cancel_requested = True
+                self._publish_execution_status("CANCEL_PENDING_ACCEPTANCE")
+            else:
+                self.get_logger().warn("No active AtomSlicer action to cancel.")
+            return
+        if self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self._publish_execution_status("CANCEL_REQUESTED")
+        self.get_logger().warn(f"Requesting controller trajectory cancellation: {reason}")
+        future = self._active_action_goal.cancel_goal_async()
+        future.add_done_callback(self._on_cancel_response)
+
+    def _on_cancel_response(self, future) -> None:
+        try:
+            response = future.result()
+            if not response.goals_canceling:
+                self.get_logger().error(
+                    "Controller did not acknowledge cancel request; check robot immediately."
+                )
+                self._publish_execution_status("CANCEL_NOT_ACKNOWLEDGED")
+        except Exception as exc:
+            self.get_logger().error(f"Trajectory cancel request failed: {exc}")
+            self._publish_execution_status("CANCEL_ERROR")
 
     # ----------------------------------------------------------------------
     # IK helpers used by the legacy Cartesian interface

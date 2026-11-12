@@ -66,6 +66,11 @@ public:
       create_publisher<visualization_msgs::msg::Marker>(
         "/atomslicer/path", qos);
 
+    // RViz-only non-deposition moves. Never consumed by the robot planner.
+    travel_path_pub_ =
+      create_publisher<visualization_msgs::msg::Marker>(
+        "/atomslicer/travel_path", qos);
+
     normals_pub_ =
       create_publisher<visualization_msgs::msg::Marker>(
         "/atomslicer/normals", qos);
@@ -78,11 +83,18 @@ public:
       create_publisher<geometry_msgs::msg::PoseArray>(
         "/atomslicer/tcp_poses", qos);
 
+    // Opt-in executable pose stream including non-extruding G-code travel.
+    // The validated deposition-only topic above remains unchanged.
+    tcp_poses_with_travel_pub_ =
+      create_publisher<geometry_msgs::msg::PoseArray>(
+        "/atomslicer/tcp_poses_with_travel", qos);
+
     // Give RViz/publishers a short time to initialise.
     timer_ = create_wall_timer(
       std::chrono::seconds(1),
       [this]() {
         publishPath();
+        publishTravelPath();
         publishNormals();
         publishPoses();
       });
@@ -402,6 +414,64 @@ private:
     path_pub_->publish(marker);
   }
 
+  // Visualise only G-code moves with no positive extrusion.
+  // The existing /atomslicer/path and /atomslicer/tcp_poses remain unchanged.
+  void publishTravelPath()
+  {
+    visualization_msgs::msg::Marker marker;
+
+    marker.header.frame_id = "print_frame";
+    marker.header.stamp = now();
+    marker.ns = "atomslicer_travel_path";
+    marker.id = 0;
+    marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.pose.orientation.w = 1.0;
+    marker.scale.x = 0.0005;
+
+    // Orange distinguishes travel from the existing cyan deposition path.
+    marker.color.r = 1.0;
+    marker.color.g = 0.5;
+    marker.color.b = 0.0;
+    marker.color.a = 1.0;
+
+    for (std::size_t i = 1; i < waypoints_.size(); ++i) {
+      const auto & previous = waypoints_[i - 1];
+      const auto & current = waypoints_[i];
+
+      // Extrusion is relative (M83); E=0 identifies a travel move.
+      if (current.extrusion > 0.0) {
+        continue;
+      }
+
+      // Some AtomSlicer records change normals without moving the TCP.
+      if (current.x == previous.x &&
+          current.y == previous.y &&
+          current.z == previous.z)
+      {
+        continue;
+      }
+
+      // Match the original path marker's print-local coordinates and
+      // visualization_scale. Do not modify actual robot TCP poses.
+      geometry_msgs::msg::Point start;
+      geometry_msgs::msg::Point end;
+
+      start.x = (previous.x - print_origin_x_) * visualization_scale_;
+      start.y = (previous.y - print_origin_y_) * visualization_scale_;
+      start.z = (previous.z - print_origin_z_) * visualization_scale_;
+
+      end.x = (current.x - print_origin_x_) * visualization_scale_;
+      end.y = (current.y - print_origin_y_) * visualization_scale_;
+      end.z = (current.z - print_origin_z_) * visualization_scale_;
+
+      marker.points.push_back(start);
+      marker.points.push_back(end);
+    }
+
+    travel_path_pub_->publish(marker);
+  }
+
   void publishNormals()
   {
     visualization_msgs::msg::Marker marker;
@@ -494,12 +564,15 @@ private:
   {
     geometry_msgs::msg::PoseArray pose_array;
     geometry_msgs::msg::PoseArray tcp_pose_array;
+    geometry_msgs::msg::PoseArray tcp_poses_with_travel;
 
     pose_array.header.frame_id = "print_frame";
     pose_array.header.stamp = now();
 
     tcp_pose_array.header.frame_id = "print_frame";
     tcp_pose_array.header.stamp = pose_array.header.stamp;
+
+    tcp_poses_with_travel.header = tcp_pose_array.header;
 
     const std::size_t stride =
       std::max(1, pose_stride_);
@@ -541,9 +614,23 @@ private:
       const auto & previous = waypoints_[i - 1];
       const auto & current = waypoints_[i];
 
-      // Positive extrusion means the move ending at the current
-      // waypoint is an actual deposition move.
+      // Non-deposition waypoints are included only in the opt-in stream.
+      // Keep the last printing orientation while travelling: this does not
+      // change the existing minimum-twist deposition-frame calculation.
+      // The first G-code waypoint (index 0) is inserted below, after the
+      // orientation of the first deposition pose has been established.
       if (current.extrusion <= 0.0) {
+        if (frame_initialised) {
+          geometry_msgs::msg::Pose travel_pose;
+          travel_pose.position.x = current.x - print_origin_x_;
+          travel_pose.position.y = current.y - print_origin_y_;
+          travel_pose.position.z = current.z - print_origin_z_;
+          travel_pose.orientation.x = previous_quaternion.x();
+          travel_pose.orientation.y = previous_quaternion.y();
+          travel_pose.orientation.z = previous_quaternion.z();
+          travel_pose.orientation.w = previous_quaternion.w();
+          tcp_poses_with_travel.poses.push_back(travel_pose);
+        }
         continue;
       }
 
@@ -776,6 +863,7 @@ private:
       tcp_pose.orientation.w = quaternion.w();
 
       tcp_pose_array.poses.push_back(tcp_pose);
+      tcp_poses_with_travel.poses.push_back(tcp_pose);
 
       // Save the completed frame for the next minimum-twist transport.
       previous_x_axis = x_axis;
@@ -811,8 +899,34 @@ private:
       ++valid_pose_count;
     }
 
+    // The initial annotated waypoint is a positioning target with E=0.
+    // Include it in the full execution stream so the FIRST deposition G1
+    // remains a real motion between two TCP poses, rather than disappearing
+    // into the unextruded approach. Never change the original deposition-only
+    // stream or its rotation-minimising orientation calculation.
+    //
+    // Reuse the orientation of the first deposited pose for the positioning
+    // target: the nozzle does not need an arbitrary tool rotation before
+    // extrusion starts. Unexpected G-code/pose counts are independently
+    // rejected by the planner's strict G-code alignment check.
+    if (frame_initialised &&
+        !tcp_poses_with_travel.poses.empty() &&
+        waypoints_.front().extrusion <= 0.0)
+    {
+      const auto & first = waypoints_.front();
+      geometry_msgs::msg::Pose initial_pose;
+      initial_pose.position.x = first.x - print_origin_x_;
+      initial_pose.position.y = first.y - print_origin_y_;
+      initial_pose.position.z = first.z - print_origin_z_;
+      initial_pose.orientation =
+        tcp_poses_with_travel.poses.front().orientation;
+      tcp_poses_with_travel.poses.insert(
+        tcp_poses_with_travel.poses.begin(), initial_pose);
+    }
+
     poses_pub_->publish(pose_array);
     tcp_poses_pub_->publish(tcp_pose_array);
+    tcp_poses_with_travel_pub_->publish(tcp_poses_with_travel);
   }
 
   std::string gcode_file_;
@@ -839,6 +953,10 @@ private:
 
   rclcpp::Publisher<
     visualization_msgs::msg::Marker>::SharedPtr
+    travel_path_pub_;
+
+  rclcpp::Publisher<
+    visualization_msgs::msg::Marker>::SharedPtr
     normals_pub_;
 
   rclcpp::Publisher<
@@ -848,6 +966,10 @@ private:
   rclcpp::Publisher<
     geometry_msgs::msg::PoseArray>::SharedPtr
     tcp_poses_pub_;
+
+  rclcpp::Publisher<
+    geometry_msgs::msg::PoseArray>::SharedPtr
+    tcp_poses_with_travel_pub_;
 
   rclcpp::TimerBase::SharedPtr timer_;
 };
