@@ -80,8 +80,28 @@ class URcontrol(Node):
         # This is NOT an UR16e Cartesian IK or AtomSlicer trajectory planner.
         self.declare_parameter("ur16e_lab_max_joint_delta_rad", 0.017453292519943295)
 
+        # UR16e execution profiles:
+        # - commissioning: existing small joint-space test movements
+        # - full_print: complete, validated AtomSlicer joint trajectories
+        #
+        # Full printing must be explicitly selected when launching move_ur.
+        self.declare_parameter("ur16e_execution_profile", "commissioning")
+
         self.ur_type = self.get_parameter("ur_type").value
         self.ur16e_joint_only = str(self.ur_type).strip().lower() == "ur16e"
+
+        self.ur16e_execution_profile = str(
+            self.get_parameter("ur16e_execution_profile").value
+        ).strip().lower()
+
+        if self.ur16e_execution_profile not in ("commissioning", "full_print"):
+            raise ValueError(
+                "ur16e_execution_profile must be commissioning or full_print"
+            )
+
+        if not self.ur16e_joint_only and self.ur16e_execution_profile != "commissioning":
+            raise ValueError("full_print profile is only supported for UR16e")
+
         self.robot_topic_prefix = "/ur16e" if self.ur16e_joint_only else "/ur10e"
         if str(self.ur_type).strip().lower() not in ("ur10e", "ur16e"):
             raise ValueError(f"Unsupported ur_type: {self.ur_type}")
@@ -156,6 +176,14 @@ class URcontrol(Node):
         self._action_goal_duration_sec = 0.0
         self._action_last_log_ns = None
         self._action_target_q = None
+        # Full-print execution state.
+        # Prevent a complete print job from being submitted twice
+        # during the same move_ur session.
+        self._ur16e_full_job_consumed = False
+        # Single pending full-print command.
+        # Dispatched on the next fresh /joint_states callback.
+        self._pending_full_print_trajectory = None
+        self._pending_full_print_queued_at = None
 
         self.toggle_log = True
         self.shutdown_requested = False
@@ -173,8 +201,9 @@ class URcontrol(Node):
         self.robot = None
         if self.ur16e_joint_only:
             self.get_logger().warn(
-                "UR16e JOINT-ONLY COMMISSIONING MODE. UR10e FK/IK and legacy Cartesian "
-                "commands are disabled. Only short live-state action goals are allowed."
+                f"UR16e execution profile: {self.ur16e_execution_profile}. "
+                "UR10e FK/IK and legacy Cartesian inputs are disabled. "
+                "Controller action feedback and cancellation remain enabled."
             )
         else:
             self.kinematics = UR10eKinematics()
@@ -388,6 +417,167 @@ class URcontrol(Node):
             q_previous, t_previous = q, t
         return True
 
+    def _ur16e_full_job_trajectory_ok(self, trajectory: JointTrajectory) -> bool:
+        """Validate a complete UR16e joint trajectory before action execution.
+
+        Checks current state, approach, timestamps, joint continuity and
+        cubic interpolation velocity/acceleration.
+
+        This is joint-space validation, NOT calibrated FK or collision
+        validation. Physical clearance must be approved separately.
+        """
+        if not self.ur16e_joint_only:
+            return True
+
+        age = (
+            None if self.joint_state_received_monotonic is None
+            else time.monotonic() - self.joint_state_received_monotonic
+        )
+
+        if (
+            not self.has_joint_state
+            or self.current_q is None
+            or age is None
+            or age > 0.5
+            or age < 0.0
+        ):
+            self.get_logger().error(
+                "UR16e FULL PRINT: live joint state missing/stale"
+            )
+            return False
+
+        if (
+            self.current_joint_velocities is None
+            or np.max(np.abs(self.current_joint_velocities)) > 0.01
+        ):
+            self.get_logger().error(
+                "UR16e FULL PRINT: robot must be stationary"
+            )
+            return False
+
+        points = trajectory.points
+
+        if not points or any(len(p.velocities) != 6 for p in points):
+            self.get_logger().error(
+                "UR16e FULL PRINT: six velocities required per point"
+            )
+            return False
+
+        t = np.asarray(
+            [self._duration_to_seconds(p.time_from_start) for p in points],
+            dtype=float,
+        )
+        q = np.asarray([p.positions for p in points], dtype=float)
+        v = np.asarray([p.velocities for p in points], dtype=float)
+
+        if (
+            q.shape != (len(points), 6)
+            or v.shape != q.shape
+            or not np.all(np.isfinite(t))
+            or not np.all(np.isfinite(q))
+            or not np.all(np.isfinite(v))
+        ):
+            self.get_logger().error(
+                "UR16e FULL PRINT: invalid trajectory arrays"
+            )
+            return False
+
+        # First trajectory point includes the planned approach.
+        # Reject a large unverified movement from the current state.
+        if (
+            t[0] < 1.0
+            or t[-1] > 7200.0
+            or np.max(np.abs(q[0] - self.current_q)) > 0.35
+        ):
+            self.get_logger().error(
+                "UR16e FULL PRINT: unsafe approach or total duration; "
+                "replan from the current robot state (never reuse an old CSV)"
+            )
+            return False
+
+        if np.max(np.abs(v[-1])) > 1e-3:
+            self.get_logger().error(
+                "UR16e FULL PRINT: final velocity must be zero"
+            )
+            return False
+
+        # Include the current stationary joint state at t=0.
+        q_all = np.vstack((self.current_q, q))
+        v_all = np.vstack((np.zeros(6, dtype=float), v))
+
+        dt = np.diff(np.r_[0.0, t])
+        dq = np.diff(q_all, axis=0)
+
+        if np.any(dt < 0.002 - 1e-8):
+            self.get_logger().error(
+                "UR16e FULL PRINT: interval below 2 ms"
+            )
+            return False
+
+        if np.max(np.abs(dq[1:])) > 0.35:
+            self.get_logger().error(
+                "UR16e FULL PRINT: excessive consecutive joint step"
+            )
+            return False
+
+        # Exact cubic-Hermite acceleration at segment endpoints.
+        span = dt[:, None]
+
+        a_start = (
+            6.0 * dq / span**2
+            - (4.0*v_all[:-1] + 2.0*v_all[1:]) / span
+        )
+
+        a_end = (
+            -6.0 * dq / span**2
+            + (2.0*v_all[:-1] + 4.0*v_all[1:]) / span
+        )
+
+        peak_acc = float(
+            np.max(np.abs(np.stack((a_start, a_end))))
+        )
+
+        # Check interior velocity extrema where acceleration is zero.
+        da = a_end - a_start
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = np.divide(
+                -a_start,
+                da,
+                out=np.zeros_like(da),
+                where=np.abs(da) > 1e-12,
+            )
+
+        inside = (u > 0.0) & (u < 1.0)
+
+        v_ext = (
+            v_all[:-1]
+            + span * (a_start*u + 0.5*da*u*u)
+        )
+        v_ext = np.where(inside, v_ext, 0.0)
+
+        peak_vel = float(
+            max(np.max(np.abs(v_all)), np.max(np.abs(v_ext)))
+        )
+
+        # Conservative application-level software limits.
+        # These are not a substitute for UR hardware safety limits.
+        if peak_vel > 0.50 + 1e-6 or peak_acc > 2.0 + 1e-6:
+            self.get_logger().error(
+                "UR16e FULL PRINT: velocity/acceleration outside "
+                f"software limits: {peak_vel:.3f} rad/s, "
+                f"{peak_acc:.3f} rad/s^2"
+            )
+            return False
+
+        self.get_logger().info(
+            f"UR16e FULL PRINT validated: {len(points)} points, "
+            f"{t[-1]:.1f} s; cubic peaks={peak_vel:.3f} rad/s, "
+            f"{peak_acc:.3f} rad/s^2; no extrusion commanded"
+        )
+
+        return True
+
     # ----------------------------------------------------------------------
     # Existing keyboard / lifecycle callbacks
     # ----------------------------------------------------------------------
@@ -472,6 +662,36 @@ class URcontrol(Node):
                 self.current_joint_velocities = v
         self.joint_state_received_monotonic = time.monotonic()
         self.has_joint_state = True
+
+        # Dispatch a pending full-print job using this fresh state.
+        if self._pending_full_print_trajectory is not None:
+            trajectory = self._pending_full_print_trajectory
+            queued_at = self._pending_full_print_queued_at
+
+            self._pending_full_print_trajectory = None
+            self._pending_full_print_queued_at = None
+
+            # Reject old queued commands after communication loss.
+            if (
+                queued_at is None
+                or time.monotonic() - queued_at > 2.0
+            ):
+                self.get_logger().error(
+                    "UR16e full-print command expired."
+                )
+                self._publish_execution_status("REJECTED_STALE_COMMAND")
+
+            elif self._ur16e_full_job_trajectory_ok(trajectory):
+                # Consume before sending: prevents automatic replay
+                # even if the action server rejects the goal.
+                self._ur16e_full_job_consumed = True
+                self._send_controller_action(trajectory)
+
+            else:
+                self._publish_execution_status(
+                    "REJECTED_FULL_PRINT_VALIDATION"
+                )
+
         if not self.ur16e_joint_only:
             self.robot.q = q.copy()
             self.robot_DH.q = q.copy()
@@ -641,30 +861,63 @@ class URcontrol(Node):
     # ----------------------------------------------------------------------
     # Multi-point execution boundary for the upcoming AtomSlicer planner
     # ----------------------------------------------------------------------
+
     def get_joint_trajectory(self, msg):
-        """Validate and forward a complete joint trajectory to the UR controller."""
+        """Forward a validated trajectory through the existing controller."""
+
+        # Never overlap controller goals.
+        if self._action_pending or self._active_action_goal is not None:
+            self.get_logger().error(
+                "Rejected trajectory: controller action already active."
+            )
+            return
+
+        full_print = (
+            self.ur16e_joint_only
+            and self.ur16e_execution_profile == "full_print"
+        )
+
+        # A full print can only be submitted once per node session.
+        if full_print:
+            if (
+                self._ur16e_full_job_consumed
+                or self._pending_full_print_trajectory is not None
+            ):
+                self.get_logger().error(
+                    "UR16e full-print job already queued or attempted."
+                )
+                return
+
+        # Preserve the original trajectory normalization.
         trajectory = self._normalise_joint_trajectory(msg)
         if trajectory is None:
             return
-        if not self._ur16e_lab_trajectory_ok(trajectory):
+
+        if full_print:
+            # Wait for the next actual joint-state callback.
+            # This avoids a stale-state check immediately after
+            # processing a large 16081-point ROS message.
+            self._pending_full_print_trajectory = trajectory
+            self._pending_full_print_queued_at = time.monotonic()
+
+            self._publish_execution_status(
+                "WAITING_FOR_JOINT_STATE"
+            )
+
+            self.get_logger().info(
+                f"UR16e full-print trajectory received: "
+                f"{len(trajectory.points)} points."
+            )
             return
 
-        if self._action_pending or self._active_action_goal is not None:
-            self.get_logger().error(
-                "Rejected new multi-point trajectory: a controller action "
-                "goal is pending or active."
-            )
+        # Original commissioning / UR10e execution behaviour.
+        if not self._ur16e_lab_trajectory_ok(trajectory):
             return
 
         if self.use_controller_action:
             self._send_controller_action(trajectory)
-            return
-
-        if self._publish_validated_trajectory(trajectory):
-            self.get_logger().info(
-                "Forwarded validated multi-point trajectory with "
-                f"{len(trajectory.points)} points to the UR controller."
-            )
+        else:
+            self._publish_validated_trajectory(trajectory)
 
     def _normalise_joint_trajectory(
         self,
@@ -850,6 +1103,9 @@ class URcontrol(Node):
         except Exception as exc:
             self._action_pending = False
             self._action_target_q = None
+            # Prevent accidental replay of a complete print job.
+            # Restarting the execution node explicitly rearms it.
+            self._ur16e_full_job_consumed = False
             self._publish_execution_status("ERROR_SENDING_GOAL")
             self.get_logger().error(f"Failed to send trajectory action goal: {exc}")
 
@@ -950,8 +1206,19 @@ class URcontrol(Node):
             self._publish_execution_status("FAILED")
 
     def _cancel_action_callback(self, msg: Bool) -> None:
-        if msg.data:
-            self._request_action_cancel("ROS cancellation request")
+        if not msg.data:
+            return
+
+        if self._pending_full_print_trajectory is not None:
+            self._pending_full_print_trajectory = None
+            self._pending_full_print_queued_at = None
+            self._publish_execution_status("CANCELED_QUEUED")
+            self.get_logger().warn(
+                "Canceled queued full-print trajectory."
+            )
+            return
+
+        self._request_action_cancel("ROS cancellation request")
 
     def _request_action_cancel(self, reason: str) -> None:
         if not self.use_controller_action:

@@ -197,6 +197,15 @@ class AtomSlicerTrajectory(Node):
             "/ur10e/target_joint_trajectory",
         )
         self.declare_parameter("publish_joint_trajectory", True)
+
+        # Explicit opt-in for UR16e trajectory publication.
+        # The existing move_ur execution node remains responsible
+        # for validating and forwarding controller action goals.
+        self.declare_parameter(
+            "ur16e_allow_trajectory_publication",
+            False,
+        )
+
         # Optional audit CSV: never a controller command.
         self.declare_parameter("joint_trajectory_preview_csv", "")
 
@@ -314,6 +323,11 @@ class AtomSlicerTrajectory(Node):
         )
         self.publish_joint_trajectory = bool(
             self.get_parameter("publish_joint_trajectory").value
+        )
+        self.ur16e_allow_trajectory_publication = bool(
+            self.get_parameter(
+                "ur16e_allow_trajectory_publication"
+            ).value
         )
         self.joint_trajectory_preview_csv = str(
             self.get_parameter("joint_trajectory_preview_csv").value
@@ -438,8 +452,10 @@ class AtomSlicerTrajectory(Node):
         )
         if self.robot_model == "ur16e":
             self.get_logger().warn(
-                "UR16e preview ONLY: nominal DH, no robot-specific calibration/collision "
-                "verification yet. Real-robot trajectory publication is prohibited."
+                "UR16e nominal DH model in use. "
+                "Robot-specific calibration and collision verification "
+                "are required before physical execution. "
+                f"Trajectory publication enabled: {self.publish_joint_trajectory}."
             )
         self.get_logger().info(
             f"Input={self.tcp_pose_topic}, base_frame={self.base_frame}, "
@@ -491,10 +507,13 @@ class AtomSlicerTrajectory(Node):
                     "UR16e nominal DH analysis requires base_frame:=base "
                     "(NOT base_link, which is rotated 180 degrees)"
                 )
-            if self.publish_joint_trajectory:
+            if (
+                self.publish_joint_trajectory
+                and not self.ur16e_allow_trajectory_publication
+            ):
                 raise ValueError(
-                    "UR16e AtomSlicer trajectory publication is NOT validated. "
-                    "Set publish_joint_trajectory:=false for offline planning."
+                    "UR16e trajectory publication requires explicit "
+                    "ur16e_allow_trajectory_publication:=true."
                 )
         if not math.isfinite(self.tf_timeout_sec) or self.tf_timeout_sec <= 0.0:
             raise ValueError("tf_timeout_sec must be finite and > 0")

@@ -282,7 +282,17 @@ def verify_stationary_dwell_timeline():
     ]
     assert all(np.array_equal(plan.joint_positions[d.start_trajectory_index],
                               plan.joint_positions[d.end_trajectory_index]) for d in plan.dwells)
-    assert math.isclose(sum(d.minimum_duration_sec for d in plan.dwells), 8.0/45.0)
+    # Four 2 mm standalone events, limited to 2 mm/s.
+    assert len(plan.dwells) == 4
+    assert all(
+        math.isclose(d.minimum_duration_sec, 1.0, abs_tol=1e-9)
+        for d in plan.dwells
+    )
+    assert math.isclose(
+        sum(d.minimum_duration_sec for d in plan.dwells),
+        4.0,
+        abs_tol=1e-9,
+    )
     p = get_offline_planner()
     result = p._build_timed_joint_trajectory(
         np.zeros(6), list(plan.joint_positions), plan.tcp_transforms,

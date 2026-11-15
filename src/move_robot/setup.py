@@ -30,6 +30,7 @@ setup(
             'keyboard_node = move_robot.keyboard:main',
             'arduino_latency_tester = move_robot.arduino_latency_tester:main',
             'robot_latency_tester = move_robot.robot_latency_tester:main',
+            'atomslicer_extruder = move_robot.atomslicer_extruder:main',
         ],
     },
 )

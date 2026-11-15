@@ -49,9 +49,39 @@ class BedFrameTests(unittest.TestCase):
         for dim in (-0.4784, -0.3600, 0.1807, 0.17415, 0.11985, 0.11655):
             self.assertTrue(any(isinstance(x,float) and abs(x-dim)<1e-10
                                 for x in constants), f'missing nominal DH length {dim}')
-        planner = (ROOT/'src/move_robot/move_robot/atomslicer_trajectory.py').read_text()
-        self.assertIn('UR16e AtomSlicer trajectory publication is NOT validated', planner)
+
+        # Verify that UR16e support remains present.
+        planner_path = (
+            ROOT / "src/move_robot/move_robot/atomslicer_trajectory.py"
+        )
+        planner = planner_path.read_text()
+        planner_ast = ast.parse(planner)
+
         self.assertIn('self.robot_model == "ur16e"', planner)
+
+        # UR16e publication must be explicitly authorized.
+        # The parameter must default to False.
+        declarations = [
+            node
+            for node in ast.walk(planner_ast)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "declare_parameter"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "ur16e_allow_trajectory_publication"
+        ]
+
+        self.assertEqual(len(declarations), 1)
+        self.assertIsInstance(declarations[0].args[1], ast.Constant)
+        self.assertIs(declarations[0].args[1].value, False)
+
+        # Verify that publication still requires the opt-in flag.
+        self.assertIn(
+            "and not self.ur16e_allow_trajectory_publication",
+            planner,
+        )
+
 
 
 if __name__ == '__main__':

@@ -1,0 +1,44 @@
+description: Nozzle tip touching the bed through paper; robot Base frame, mm
+stamp: '2026-11-13T09:16:23'
+config: /home/ansh/Desktop/thesis/robotic-3d-printing/calibration/lab_20261113/axisforge_probe_config.yaml
+paper_thickness_mm: 0.1
+nozzle_rpy_deg:
+- 180.0
+- 0.0
+- 90.0
+tcp_offset_mm:
+- -65.73
+- 3.56
+- 99.38
+transform:
+  origin_at_center: true
+  bed_size_mm:
+  - 235.0
+  - 235.0
+  x_offset: -848.468127
+  y_offset: -488.07053
+  z_offset: 98.772552
+points:
+- point: 1
+  grid_xy:
+  - 30.0
+  - 30.0
+  gcode_xy:
+  - 30.0845
+  - 30.0746
+  nozzle_base_mm:
+  - -700.8837
+  - -340.4959
+  - 128.725
+  bed_z_mm: 128.625
+  commanded_base_mm:
+  - -700.9681
+  - -340.5705
+  - 128.7726
+  joints_rad:
+  - -2.537294
+  - -2.287874
+  - -1.431532
+  - -0.99298
+  - 1.570798
+  - 0.604299

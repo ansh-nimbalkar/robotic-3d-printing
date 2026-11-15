@@ -13,6 +13,9 @@ import numpy as np
 
 from move_robot.atomslicer_feedrates import ExtrusionOnlyEvent, MotionTiming
 
+# Conservative filament speed for stationary prime/retract events.
+# This changes dwell timing, not the model's geometry or deposition paths.
+MAX_STANDALONE_EXTRUSION_SPEED_MM_S = 2.0
 
 @dataclass(frozen=True)
 class ScheduledDwell:
@@ -80,11 +83,15 @@ def insert_stationary_dwells(
         transforms.append(np.asarray(tcp_transforms[i], dtype=float).copy())
 
         for e in events_by_pose.get(i, []):
-            minimum_sec = abs(e.delta_e_mm) / e.feedrate_mm_s
+            effective_speed_mm_s = min(
+                e.feedrate_mm_s,
+                MAX_STANDALONE_EXTRUSION_SPEED_MM_S,
+            )
+            minimum_sec = abs(e.delta_e_mm) / effective_speed_mm_s
             if not math.isfinite(minimum_sec) or minimum_sec <= 0.0:
                 raise ValueError("Nonpositive/nonfinite extrusion-only dwell")
             start_idx = len(positions) - 1
-            speeds.append(e.feedrate_mm_s)  # no Cartesian motion in this segment
+            speeds.append(effective_speed_mm_s)  # no Cartesian motion in this segment
             floors.append(minimum_sec)
             positions.append(q[i].copy())
             transforms.append(np.asarray(tcp_transforms[i], dtype=float).copy())
