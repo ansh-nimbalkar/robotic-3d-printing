@@ -18,6 +18,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from std_msgs.msg import Float32, String
+from move_robot.extrusion_follower import StepFollower, bounded_progress
 
 
 class AtomSlicerExtruder(Node):
@@ -31,16 +32,18 @@ class AtomSlicerExtruder(Node):
         )
         self.declare_parameter("enable_motor_output", False)
 
-        self.prefix = Path(
-            self.get_parameter("schedule_prefix").value
-        ).expanduser()
+        self.prefix = Path(self.get_parameter("schedule_prefix").value).expanduser()
 
-        self.motor_enabled = bool(
-            self.get_parameter("enable_motor_output").value
-        )
+        self.motor_enabled = bool(self.get_parameter("enable_motor_output").value)
 
         self.started_at = time.time()
+        self.run_id = ""
+        self.job_id = ""
+        self.phase_rate = 1.0
+        self.engine = None
+        self.last_state_publish = 0.0
         self.active = False
+        self.shutting_down = False
         self.finished = False
         # Latest progress received from the robot controller.
         self.latest_progress = None
@@ -57,30 +60,27 @@ class AtomSlicerExtruder(Node):
 
         # A preview does not even create a motor publisher.
         self.motor_pub = (
-            self.create_publisher(Float32, "/stepper/speed", 10)
-            if self.motor_enabled else None
+            self.create_publisher(Float32, "/stepper/speed", 1)
+            if self.motor_enabled
+            else None
         )
 
         status_qos = QoSProfile(depth=1)
         status_qos.reliability = ReliabilityPolicy.RELIABLE
         status_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
+        self.state_pub = self.create_publisher(
+            String, "/ur16e/atomslicer_extruder_state", 10
+        )
+        self.sample_pub = self.create_publisher(
+            String, "/ur16e/atomslicer_extrusion_sample", 10
+        )
         self.create_subscription(
-            String,
-            "/ur16e/atomslicer_execution_status",
-            self.on_status,
-            status_qos,
+            String, "/ur16e/atomslicer_execution", self.on_execution, status_qos
         )
 
-        self.create_subscription(
-            Float32,
-            "/ur16e/atomslicer_execution_progress_sec",
-            self.on_progress,
-            10,
-        )
-
-        # Sample controller progress at a stable 20 Hz.
-        self.create_timer(0.05, self.update_motor)
+        # Refresh at 50 Hz, well within the firmware's 300 ms watchdog.
+        self.create_timer(0.02, self.update_motor)
 
         # Check for loss of controller feedback.
         self.create_timer(0.1, self.check_feedback)
@@ -99,16 +99,18 @@ class AtomSlicerExtruder(Node):
         segment_path = Path(f"{self.prefix}_segments.csv")
         event_path = Path(f"{self.prefix}_events.csv")
 
-        # For actual motor output, require a schedule regenerated
-        # during the current execution session.
-        if (
-            self.motor_enabled
-            and summary_path.stat().st_mtime < self.started_at
-        ):
-            raise ValueError("Extrusion schedule is not from this session")
-
         summary = json.loads(summary_path.read_text())
 
+        if summary.get("job_id") != self.job_id or not self.job_id:
+            raise ValueError("Extrusion schedule does not match submitted trajectory")
+        segment_path = Path(summary["segments_file"])
+        event_path = Path(summary["events_file"])
+        for path, key in (
+            (segment_path, "segments_sha256"),
+            (event_path, "events_sha256"),
+        ):
+            if hashlib.sha256(path.read_bytes()).hexdigest() != summary[key]:
+                raise ValueError("Extrusion CSV checksum mismatch")
         gcode = Path(summary["gcode_file"])
         checksum = hashlib.sha256(gcode.read_bytes()).hexdigest()
 
@@ -122,23 +124,26 @@ class AtomSlicerExtruder(Node):
 
         with segment_path.open(newline="") as f:
             for row in csv.DictReader(f):
-                intervals.append((
-                    float(row["start_s"]),
-                    float(row["end_s"]),
-                    float(row["stepper_steps_s"]),
-                ))
+                intervals.append(
+                    (
+                        float(row["start_s"]),
+                        float(row["end_s"]),
+                        float(row["stepper_steps_s"]),
+                    )
+                )
 
         with event_path.open(newline="") as f:
             for row in csv.DictReader(f):
-                intervals.append((
-                    float(row["anchor_trajectory_s"]),
-                    float(row["dwell_end_s"]),
-                    float(row["planned_stepper_steps_s"]),
-                ))
+                intervals.append(
+                    (
+                        float(row["anchor_trajectory_s"]),
+                        float(row["dwell_end_s"]),
+                        float(row["planned_stepper_steps_s"]),
+                    )
+                )
 
         if len(intervals) != (
-            summary["motion_segments"]
-            + summary["extrusion_only_events_scheduled"]
+            summary["motion_segments"] + summary["extrusion_only_events_scheduled"]
         ):
             raise ValueError("Extrusion interval count mismatch")
 
@@ -165,6 +170,8 @@ class AtomSlicerExtruder(Node):
 
         duration = float(summary["trajectory_duration_s"])
 
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid schedule duration")
         if times[-1] > duration + 1e-5:
             raise ValueError("Extrusion exceeds robot trajectory duration")
 
@@ -174,10 +181,10 @@ class AtomSlicerExtruder(Node):
 
         self.times = times
         self.steps = steps
+        self.engine = StepFollower(times, steps)
 
         self.get_logger().info(
-            f"Schedule loaded: {len(intervals)} intervals, "
-            f"{duration:.3f} seconds."
+            f"Schedule loaded: {len(intervals)} intervals, " f"{duration:.3f} seconds."
         )
 
     def steps_at(self, elapsed):
@@ -191,15 +198,9 @@ class AtomSlicerExtruder(Node):
 
         i = bisect.bisect_right(self.times, elapsed) - 1
 
-        fraction = (
-            (elapsed - self.times[i])
-            / (self.times[i + 1] - self.times[i])
-        )
+        fraction = (elapsed - self.times[i]) / (self.times[i + 1] - self.times[i])
 
-        return (
-            self.steps[i]
-            + fraction * (self.steps[i + 1] - self.steps[i])
-        )
+        return self.steps[i] + fraction * (self.steps[i + 1] - self.steps[i])
 
     def command(self, speed, force=False):
         """Publish signed stepper speed using the original ROS interface."""
@@ -214,139 +215,153 @@ class AtomSlicerExtruder(Node):
 
     def stop(self):
         self.command(0.0, force=True)
+        if self.engine is not None:
+            self.engine.halt(time.monotonic())
+            self.record_sample(self.latest_progress or 0.0, 0.0)
 
-    def on_status(self, msg):
-        status = msg.data
-
-        if status == "ACTIVE":
-            if self.active or self.finished:
-                return
-
-            try:
-                self.load_schedule()
-            except (OSError, ValueError, KeyError) as exc:
-                self.get_logger().error(f"Cannot start extrusion: {exc}")
-                self.finished = True
-                self.stop()
-                return
-
-            self.active = True
-            self.latest_progress = None
-            self.sampled_progress = None
-            self.sampled_at = None
-            self.last_feedback = time.monotonic()
-            self.last_log = 0.0
-            self.get_logger().info("Controller active; extrusion following enabled.")
-            return
-
-        if self.active:
-            self.active = False
-            self.stop()
-            self.get_logger().info(f"Extrusion stopped: {status}")
-
-        if status in ("SUCCEEDED", "CANCELED", "FAILED"):
-            self.finished = True
-
-    def on_progress(self, msg):
-        """Store controller progress; do not command the motor here."""
-        if not self.active:
-            return
-
-        elapsed = float(msg.data)
-
-        if not math.isfinite(elapsed) or elapsed < 0.0:
-            self.abort("Invalid controller progress")
-            return
-
-        if elapsed > self.times[-1] + 0.5:
-            self.abort("Controller progress exceeds schedule")
-            return
-
-        if (
-            self.latest_progress is not None
-            and elapsed < self.latest_progress - 0.001
-        ):
-            self.abort("Controller progress moved backwards")
-            return
-
-        # Physical motor output must observe execution from the start.
-        # Preview-only mode may attach to an already running trajectory.
-        if (
-            self.motor_enabled
-            and self.latest_progress is None
-            and elapsed > 0.25
-        ):
-            self.abort("Motor follower joined trajectory too late")
-            return
-
-        self.latest_progress = elapsed
-        self.last_feedback = time.monotonic()
-    
-    def update_motor(self):
-        """Follow cumulative motor steps on a regular controller-clock sample."""
-
-        if not self.active or self.latest_progress is None:
-            return
-
-        now = time.monotonic()
-        progress = min(self.latest_progress, self.times[-1])
-
-        # Establish the first sample without commanding a large
-        # catch-up movement.
-        if self.sampled_progress is None:
-            self.sampled_progress = progress
-            self.sampled_at = now
-            self.stop()
-            return
-
-        wall_dt = now - self.sampled_at
-        if wall_dt < 0.025:
-            return
-
-        progress_dt = progress - self.sampled_progress
-
-        if progress_dt < -0.001:
-            self.abort("Controller clock moved backwards")
-            return
-
-        # A large progress jump indicates lost feedback or delayed
-        # processing. Do not feed the missed material all at once.
-        if progress_dt > 2.0 * wall_dt + 0.1:
-            self.abort("Controller progress jumped unexpectedly")
-            return
-
-        # Cumulative motor steps are calculated from the verified
-        # AtomSlicer extrusion schedule.
-        step_delta = (
-            self.steps_at(progress)
-            - self.steps_at(self.sampled_progress)
+    def record_sample(self, progress, speed):
+        self.sample_pub.publish(
+            String(
+                data=json.dumps(
+                    dict(
+                        run_id=self.run_id,
+                        job_id=self.job_id,
+                        progress_sec=progress,
+                        scheduled_steps=self.engine.position(progress),
+                        commanded_steps=self.engine.commanded,
+                        speed_steps_s=speed,
+                        motor_output=self.motor_enabled,
+                        stamp_sec=self.get_clock().now().nanoseconds * 1e-9,
+                    )
+                )
+            )
         )
 
-        speed = step_delta / wall_dt
-
-        if not math.isfinite(speed) or abs(speed) > 2000.0:
-            self.abort(
-                f"Invalid stepper speed: {speed:.3f} steps/s"
-            )
+    def report_state(self, status, reason=""):
+        if (
+            status == "READY"
+            and self.motor_enabled
+            and self.motor_pub.get_subscription_count() == 0
+        ):
             return
-
-        # In preview mode command() has no motor publisher.
-        # During physical execution this is refreshed at 20 Hz.
-        self.command(speed, force=True)
-
-        self.sampled_progress = progress
-        self.sampled_at = now
-
-        if now - self.last_log >= 2.0:
-            self.last_log = now
-
-            self.get_logger().info(
-                f"Trajectory={progress:.2f}s, "
-                f"motor={speed:+.2f} steps/s "
-                f"({'COMMAND' if self.motor_enabled else 'PREVIEW'})"
+        self.state_pub.publish(
+            String(
+                data=json.dumps(
+                    dict(
+                        run_id=self.run_id,
+                        job_id=self.job_id,
+                        status=status,
+                        reason=reason,
+                    )
+                )
             )
+        )
+
+    def on_execution(self, msg):
+        if self.shutting_down:
+            return
+        try:
+            sample = json.loads(msg.data)
+            run_id, job_id, status = (
+                sample["run_id"],
+                sample["job_id"],
+                sample["status"],
+            )
+            if not job_id:
+                return
+            if (run_id, job_id) != (self.run_id, self.job_id):
+                self.stop()
+                self.active = self.finished = False
+                self.engine = None
+                self.latest_progress = None
+                self.sampled_progress = None
+                self.run_id, self.job_id = run_id, job_id
+            if (
+                status in ("PREPARING", "ACTIVE")
+                and self.engine is None
+                and not self.finished
+            ):
+                self.load_schedule()
+                self.report_state("READY")
+            if status != "ACTIVE":
+                self.active = False
+                self.stop()
+                if status in (
+                    "SUCCEEDED",
+                    "CANCELED",
+                    "FAILED",
+                    "STOPPING",
+                ) or status.startswith(("CANCEL", "ERROR", "REJECTED")):
+                    self.finished = True
+                return
+            if self.finished:
+                return
+            age = self.get_clock().now().nanoseconds * 1e-9 - float(sample["stamp_sec"])
+            if not math.isfinite(age) or age < -0.1 or age > 0.5:
+                raise ValueError("Stale execution feedback")
+            elapsed = float(sample["progress_sec"])
+            if (
+                not math.isfinite(elapsed)
+                or elapsed < 0
+                or elapsed > self.times[-1] + 0.5
+            ):
+                raise ValueError("Invalid controller progress")
+            if self.motor_enabled and self.latest_progress is None and elapsed > 0.25:
+                raise ValueError("Motor follower joined trajectory too late")
+            if (
+                self.latest_progress is not None
+                and elapsed < self.latest_progress - 0.001
+            ):
+                raise ValueError("Controller progress moved backwards")
+            if (
+                not self.motor_enabled
+                and self.latest_progress is None
+                and elapsed > 0.25
+            ):
+                self.engine.commanded = self.engine.position(elapsed)
+            self.phase_rate = float(sample.get("phase_rate", sample["scaling"]))
+            if not math.isfinite(self.phase_rate) or not 0 <= self.phase_rate <= 1:
+                raise ValueError("Invalid progress rate")
+            self.latest_progress = elapsed
+            self.last_feedback = time.monotonic()
+            self.active = True
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.abort(str(exc))
+
+    def update_motor(self):
+        if not self.active or self.latest_progress is None or self.engine is None:
+            return
+        now = time.monotonic()
+        # Interpolate only within one recent feedback interval. Stale feedback
+        # is never turned into an indefinitely advancing host clock.
+        progress = bounded_progress(
+            self.latest_progress,
+            now - self.last_feedback,
+            self.phase_rate,
+            self.times,
+            self.sampled_progress,
+        )
+        self.sampled_progress = progress
+        try:
+            speed = self.engine.update(progress, now, self.phase_rate)
+            self.command(speed, force=True)
+            if now - self.last_state_publish > 0.1:
+                self.report_state("RUNNING")
+                self.last_state_publish = now
+            self.record_sample(progress, speed)
+        except ValueError as exc:
+            self.abort(str(exc))
 
     def check_feedback(self):
+        if (
+            self.active
+            and self.motor_enabled
+            and self.motor_pub.get_subscription_count() == 0
+        ):
+            self.abort("Motor subscriber disappeared")
+            return
+        if self.engine is not None and not self.active and not self.finished:
+            self.report_state("READY")
         if (
             self.active
             and self.last_feedback is not None
@@ -358,19 +373,44 @@ class AtomSlicerExtruder(Node):
         self.stop()
         self.active = False
         self.finished = True
+        self.report_state("FAULT", reason)
         self.get_logger().error(reason)
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    from rclpy.signals import SignalHandlerOptions
+    import signal
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = AtomSlicerExtruder()
+    shutdown_requested = False
+
+    def interrupted(_signum, _frame):
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
 
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not shutdown_requested:
+            rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        was_active = node.active
+        node.shutting_down = True
+        node.active = False
+        node.finished = True
         node.stop()
+        if was_active:
+            node.report_state("FAULT", "extruder process shutdown")
+        for _ in range(3):
+            if rclpy.ok():
+                node.stop()
+                rclpy.spin_once(node, timeout_sec=0.02)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

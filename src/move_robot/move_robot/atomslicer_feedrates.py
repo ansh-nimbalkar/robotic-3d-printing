@@ -20,7 +20,9 @@ from pathlib import Path
 import numpy as np
 
 _ANNOTATED_MOTION = re.compile(r"^G1\s+.*;\s*\(")
-_FIELD = re.compile(r"(?:^|\s)([XYZEF])\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)")
+_FIELD = re.compile(
+    r"(?:^|\s)([XYZEF])\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
+)
 
 
 @dataclass(frozen=True)
@@ -61,12 +63,30 @@ def load_motion_timing(
     path = Path(gcode_path).expanduser()
     annotated: list[tuple[float, float, float, float, float]] = []
     relative_extrusion = False
+    absolute_xyz = True
+    units_mm = True
     standalone: list[ExtrusionOnlyEvent] = []
 
     with path.open("r", encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, start=1):
             clean = line.split(";", 1)[0].strip()
             command = clean.split(maxsplit=1)[0].upper() if clean else ""
+            if command == "G91":
+                absolute_xyz = False
+            elif command == "G90":
+                absolute_xyz = True
+            elif command == "G20":
+                units_mm = False
+            elif command == "G21":
+                units_mm = True
+            if relative_extrusion and command in ("G4", "G04"):
+                raise ValueError(
+                    f"Line {line_number}: G4 dwells are not supported in the annotated path"
+                )
+            if command == "G92" and any(
+                axis in dict(_FIELD.findall(clean)) for axis in "XYZ"
+            ):
+                raise ValueError(f"Line {line_number}: G92 XYZ is not supported")
             if command == "M83":
                 relative_extrusion = True
             elif command == "M82":
@@ -86,7 +106,10 @@ def load_motion_timing(
                     if "E" in fields:
                         delta_e = float(fields["E"])
                         feedrate = float(fields.get("F", "nan"))
-                        if not (math.isfinite(delta_e) and math.isfinite(feedrate)) or feedrate <= 0:
+                        if (
+                            not (math.isfinite(delta_e) and math.isfinite(feedrate))
+                            or feedrate <= 0
+                        ):
                             raise ValueError(
                                 f"Line {line_number}: invalid standalone extrusion command"
                             )
@@ -95,16 +118,22 @@ def load_motion_timing(
                                 f"Line {line_number}: standalone extrusion before first TCP pose"
                             )
                         if delta_e != 0.0:
-                            standalone.append(ExtrusionOnlyEvent(
-                                line_number=line_number,
-                                after_pose_index=len(annotated) - 1,
-                                delta_e_mm=delta_e,
-                                feedrate_mm_s=feedrate / 60.0,
-                            ))
+                            standalone.append(
+                                ExtrusionOnlyEvent(
+                                    line_number=line_number,
+                                    after_pose_index=len(annotated) - 1,
+                                    delta_e_mm=delta_e,
+                                    feedrate_mm_s=feedrate / 60.0,
+                                )
+                            )
                 continue
             if not relative_extrusion:
                 raise ValueError(
                     f"Line {line_number}: annotated motion requires M83 relative extrusion"
+                )
+            if not absolute_xyz or not units_mm:
+                raise ValueError(
+                    f"Line {line_number}: annotated path requires G90 and G21"
                 )
 
             fields = dict(_FIELD.findall(clean))

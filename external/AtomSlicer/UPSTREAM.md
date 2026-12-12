@@ -13,3 +13,6 @@ Imported:
 Purpose:
 Vendored into robotic-3d-printing for non-planar slicing and
 integration with the ROS 2 robotic printing pipeline.
+
+Repository cleanup removes unused upstream example assets and normalizes source
+formatting. The slicer algorithm and CLI are retained.

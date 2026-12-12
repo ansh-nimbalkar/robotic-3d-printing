@@ -1,6 +1,8 @@
 import math
 import sys
 import time
+import json
+import uuid
 from typing import Optional, Sequence
 
 from action_msgs.msg import GoalStatus
@@ -13,12 +15,15 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float32, Float32MultiArray, String
+from std_msgs.msg import Bool, Float32, Float64, Float32MultiArray, String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 import spatialmath as sm
 
 from move_robot.ur10e_kinematics import JOINT_NAMES, UR10eKinematics
+from move_robot.ur16e_kinematics import UR16E_LIMITS
+from move_robot.trajectory_math import cubic_bounds, ControllerPhase
+from move_robot.atomslicer_job import trajectory_id
 
 
 # builtin_interfaces/Duration.sec is a signed 32-bit integer. This limit is
@@ -86,20 +91,39 @@ class URcontrol(Node):
         #
         # Full printing must be explicitly selected when launching move_ur.
         self.declare_parameter("ur16e_execution_profile", "commissioning")
+        self.declare_parameter("require_extruder", False)
+        self.declare_parameter(
+            "speed_scaling_topic", "/speed_scaling_state_broadcaster/speed_scaling"
+        )
+        self.require_extruder = bool(self.get_parameter("require_extruder").value)
+        self._run_id = uuid.uuid4().hex
+        self._job_id = ""
+        self._extruder_ready = ""
+        self._last_extruder_state = None
+        self._stopping = False
+        self._phase = None
+        self._last_action_feedback = None
+        self._goal_sent_at = None
+        self._scaling = 1.0
+        self._scaling_received = None
+        self._progress = 0.0
 
         self.ur_type = self.get_parameter("ur_type").value
         self.ur16e_joint_only = str(self.ur_type).strip().lower() == "ur16e"
 
-        self.ur16e_execution_profile = str(
-            self.get_parameter("ur16e_execution_profile").value
-        ).strip().lower()
+        self.ur16e_execution_profile = (
+            str(self.get_parameter("ur16e_execution_profile").value).strip().lower()
+        )
 
         if self.ur16e_execution_profile not in ("commissioning", "full_print"):
             raise ValueError(
                 "ur16e_execution_profile must be commissioning or full_print"
             )
 
-        if not self.ur16e_joint_only and self.ur16e_execution_profile != "commissioning":
+        if (
+            not self.ur16e_joint_only
+            and self.ur16e_execution_profile != "commissioning"
+        ):
             raise ValueError("full_print profile is only supported for UR16e")
 
         self.robot_topic_prefix = "/ur16e" if self.ur16e_joint_only else "/ur10e"
@@ -143,10 +167,16 @@ class URcontrol(Node):
                 "use_controller_action requires accept_joint_trajectory_commands:=true"
             )
         if self.ur16e_joint_only:
-            if not (self.use_controller_action and self.accept_joint_trajectory_commands):
-                raise ValueError("UR16e commissioning requires opt-in action-backed trajectory input")
+            if not (
+                self.use_controller_action and self.accept_joint_trajectory_commands
+            ):
+                raise ValueError(
+                    "UR16e commissioning requires opt-in action-backed trajectory input"
+                )
             if self.trajectory_command_topic.startswith("/ur10e/"):
-                raise ValueError("UR16e requires a separate /ur16e/ trajectory command topic")
+                raise ValueError(
+                    "UR16e requires a separate /ur16e/ trajectory command topic"
+                )
 
         if not self._is_valid_duration(self.duration):
             raise ValueError("default_duration must be finite and greater than zero")
@@ -303,7 +333,8 @@ class URcontrol(Node):
         # Preserve the existing publication rates to avoid changing the legacy
         # G-code interpreter behaviour in this integration step.
         self.log_timer = (
-            None if self.ur16e_joint_only
+            None
+            if self.ur16e_joint_only
             else self.create_timer(0.005, self.send_log_data)
         )
         self.is_moving_timer = self.create_timer(0.002, self.publish_is_moving)
@@ -320,6 +351,28 @@ class URcontrol(Node):
         self.execution_progress_pub_ = self.create_publisher(
             Float32, f"{self.robot_topic_prefix}/atomslicer_execution_progress_sec", 10
         )
+        self.execution_sample_pub_ = self.create_publisher(
+            String,
+            f"{self.robot_topic_prefix}/atomslicer_execution",
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
+        self.create_subscription(
+            String,
+            "/ur16e/atomslicer_extruder_state",
+            self._extruder_state_callback,
+            10,
+        )
+        self.create_subscription(
+            Float64,
+            str(self.get_parameter("speed_scaling_topic").value),
+            self._scaling_callback,
+            10,
+        )
+        self.create_timer(0.1, self._execution_watchdog)
         self._controller_action_client = None
         self._cancel_action_sub = None
         if self.use_controller_action:
@@ -378,41 +431,81 @@ class URcontrol(Node):
         if self.ur16e_joint_only:
             # Nominal +/-360-degree guard, additionally subject to the real
             # controller and URDF's physical joint limits.
-            return bool(np.all(np.isfinite(q)) and np.all(np.abs(q) <= 2 * math.pi))
+            return bool(
+                np.all(np.isfinite(q)) and np.all(np.abs(q) <= UR16E_LIMITS + 1e-9)
+            )
         return self.kinematics.joint_limits_satisfied(q)
 
     def _ur16e_lab_trajectory_ok(self, trajectory: JointTrajectory) -> bool:
         """Only permit a tiny, slow command from a fresh physical joint state."""
         if not self.ur16e_joint_only:
             return True
-        if (not self.has_joint_state or self.current_q is None or
-                self.joint_state_received_monotonic is None or
-                time.monotonic() - self.joint_state_received_monotonic > 0.5):
-            self.get_logger().error("UR16e LAB: no fresh, complete /joint_states; rejected")
+        if (
+            not self.has_joint_state
+            or self.current_q is None
+            or self.joint_state_received_monotonic is None
+            or time.monotonic() - self.joint_state_received_monotonic > 0.5
+        ):
+            self.get_logger().error(
+                "UR16e LAB: no fresh, complete /joint_states; rejected"
+            )
             return False
         if not 1 <= len(trajectory.points) <= 3:
             self.get_logger().error("UR16e LAB: only 1-3 trajectory points allowed")
             return False
-        durations = [self._duration_to_seconds(p.time_from_start) for p in trajectory.points]
+        durations = [
+            self._duration_to_seconds(p.time_from_start) for p in trajectory.points
+        ]
         if durations[0] < 1.0 or durations[-1] > 15.0:
-            self.get_logger().error("UR16e LAB: first point >=1s and final <=15s required")
+            self.get_logger().error(
+                "UR16e LAB: first point >=1s and final <=15s required"
+            )
             return False
-        if np.max(np.abs(np.asarray(trajectory.points[0].positions) - self.current_q)) > 0.005:
-            self.get_logger().error("UR16e LAB: first goal must match current joint state")
+        if (
+            np.max(np.abs(np.asarray(trajectory.points[0].positions) - self.current_q))
+            > 0.005
+        ):
+            self.get_logger().error(
+                "UR16e LAB: first goal must match current joint state"
+            )
             return False
         q_previous = self.current_q
         t_previous = 0.0
         for point in trajectory.points:
             q = np.asarray(point.positions, dtype=float)
             if np.max(np.abs(q - self.current_q)) > self.ur16e_lab_max_joint_delta_rad:
-                self.get_logger().error("UR16e LAB: proposed movement exceeds joint delta guard")
+                self.get_logger().error(
+                    "UR16e LAB: proposed movement exceeds joint delta guard"
+                )
                 return False
             if point.velocities and np.max(np.abs(point.velocities)) > 1e-9:
-                self.get_logger().error("UR16e LAB: nonzero waypoint velocity forbidden")
+                self.get_logger().error(
+                    "UR16e LAB: nonzero waypoint velocity forbidden"
+                )
                 return False
             t = self._duration_to_seconds(point.time_from_start)
+            if t - t_previous < 0.002 - 1e-8:
+                self.get_logger().error("UR16e LAB: interval below 2 ms")
+                return False
+            if point.accelerations or point.effort:
+                return False
+            try:
+                _, _, peak_v, peak_a = cubic_bounds(
+                    np.array([q_previous, q]),
+                    np.zeros((2, 6)),
+                    np.array([t_previous, t]),
+                )
+            except ValueError:
+                return False
+            if np.max(peak_v) > 0.015 + 1e-8 or np.max(peak_a) > 2.0 + 1e-8:
+                self.get_logger().error(
+                    "UR16e LAB: cubic velocity/acceleration too high"
+                )
+                return False
             if np.max(np.abs(q - q_previous)) / (t - t_previous) > 0.01:
-                self.get_logger().error("UR16e LAB: requested average joint rate too high")
+                self.get_logger().error(
+                    "UR16e LAB: requested average joint rate too high"
+                )
                 return False
             q_previous, t_previous = q, t
         return True
@@ -430,7 +523,8 @@ class URcontrol(Node):
             return True
 
         age = (
-            None if self.joint_state_received_monotonic is None
+            None
+            if self.joint_state_received_monotonic is None
             else time.monotonic() - self.joint_state_received_monotonic
         )
 
@@ -441,18 +535,14 @@ class URcontrol(Node):
             or age > 0.5
             or age < 0.0
         ):
-            self.get_logger().error(
-                "UR16e FULL PRINT: live joint state missing/stale"
-            )
+            self.get_logger().error("UR16e FULL PRINT: live joint state missing/stale")
             return False
 
         if (
             self.current_joint_velocities is None
             or np.max(np.abs(self.current_joint_velocities)) > 0.01
         ):
-            self.get_logger().error(
-                "UR16e FULL PRINT: robot must be stationary"
-            )
+            self.get_logger().error("UR16e FULL PRINT: robot must be stationary")
             return False
 
         points = trajectory.points
@@ -477,18 +567,12 @@ class URcontrol(Node):
             or not np.all(np.isfinite(q))
             or not np.all(np.isfinite(v))
         ):
-            self.get_logger().error(
-                "UR16e FULL PRINT: invalid trajectory arrays"
-            )
+            self.get_logger().error("UR16e FULL PRINT: invalid trajectory arrays")
             return False
 
         # First trajectory point includes the planned approach.
         # Reject a large unverified movement from the current state.
-        if (
-            t[0] < 1.0
-            or t[-1] > 7200.0
-            or np.max(np.abs(q[0] - self.current_q)) > 0.35
-        ):
+        if t[0] < 1.0 or t[-1] > 7200.0 or np.max(np.abs(q[0] - self.current_q)) > 0.35:
             self.get_logger().error(
                 "UR16e FULL PRINT: unsafe approach or total duration; "
                 "replan from the current robot state (never reuse an old CSV)"
@@ -496,25 +580,31 @@ class URcontrol(Node):
             return False
 
         if np.max(np.abs(v[-1])) > 1e-3:
-            self.get_logger().error(
-                "UR16e FULL PRINT: final velocity must be zero"
-            )
+            self.get_logger().error("UR16e FULL PRINT: final velocity must be zero")
             return False
 
         # Include the current stationary joint state at t=0.
         q_all = np.vstack((self.current_q, q))
         v_all = np.vstack((np.zeros(6, dtype=float), v))
+        try:
+            low, high, _, _ = cubic_bounds(q_all, v_all, np.r_[0.0, t])
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            return False
+        if np.any(low < -UR16E_LIMITS - 1e-9) or np.any(high > UR16E_LIMITS + 1e-9):
+            self.get_logger().error(
+                "UR16e FULL PRINT: cubic joint position exceeds limits"
+            )
+            return False
 
         dt = np.diff(np.r_[0.0, t])
         dq = np.diff(q_all, axis=0)
 
         if np.any(dt < 0.002 - 1e-8):
-            self.get_logger().error(
-                "UR16e FULL PRINT: interval below 2 ms"
-            )
+            self.get_logger().error("UR16e FULL PRINT: interval below 2 ms")
             return False
 
-        if np.max(np.abs(dq[1:])) > 0.35:
+        if len(dq) > 1 and np.max(np.abs(dq[1:])) > 0.35:
             self.get_logger().error(
                 "UR16e FULL PRINT: excessive consecutive joint step"
             )
@@ -523,19 +613,11 @@ class URcontrol(Node):
         # Exact cubic-Hermite acceleration at segment endpoints.
         span = dt[:, None]
 
-        a_start = (
-            6.0 * dq / span**2
-            - (4.0*v_all[:-1] + 2.0*v_all[1:]) / span
-        )
+        a_start = 6.0 * dq / span**2 - (4.0 * v_all[:-1] + 2.0 * v_all[1:]) / span
 
-        a_end = (
-            -6.0 * dq / span**2
-            + (2.0*v_all[:-1] + 4.0*v_all[1:]) / span
-        )
+        a_end = -6.0 * dq / span**2 + (2.0 * v_all[:-1] + 4.0 * v_all[1:]) / span
 
-        peak_acc = float(
-            np.max(np.abs(np.stack((a_start, a_end))))
-        )
+        peak_acc = float(np.max(np.abs(np.stack((a_start, a_end)))))
 
         # Check interior velocity extrema where acceleration is zero.
         da = a_end - a_start
@@ -550,15 +632,10 @@ class URcontrol(Node):
 
         inside = (u > 0.0) & (u < 1.0)
 
-        v_ext = (
-            v_all[:-1]
-            + span * (a_start*u + 0.5*da*u*u)
-        )
+        v_ext = v_all[:-1] + span * (a_start * u + 0.5 * da * u * u)
         v_ext = np.where(inside, v_ext, 0.0)
 
-        peak_vel = float(
-            max(np.max(np.abs(v_all)), np.max(np.abs(v_ext)))
-        )
+        peak_vel = float(max(np.max(np.abs(v_all)), np.max(np.abs(v_ext))))
 
         # Conservative application-level software limits.
         # These are not a substitute for UR hardware safety limits.
@@ -591,8 +668,7 @@ class URcontrol(Node):
         if self.shutdown_timer is not None:
             return
 
-        if self._action_pending or self._active_action_goal is not None:
-            self._request_action_cancel("shutdown requested")
+        self.begin_stop("shutdown requested")
         self.get_logger().info(
             f"Received shutdown signal. Exiting in {self.shutdown_delay} seconds."
         )
@@ -641,8 +717,7 @@ class URcontrol(Node):
 
         if missing:
             self.get_logger().error(
-                "Rejected /joint_states message; missing joints: "
-                + ", ".join(missing)
+                "Rejected /joint_states message; missing joints: " + ", ".join(missing)
             )
             return
 
@@ -664,21 +739,22 @@ class URcontrol(Node):
         self.has_joint_state = True
 
         # Dispatch a pending full-print job using this fresh state.
-        if self._pending_full_print_trajectory is not None:
+        if self._pending_full_print_trajectory is not None and not self._stopping:
             trajectory = self._pending_full_print_trajectory
             queued_at = self._pending_full_print_queued_at
+
+            if queued_at is not None and time.monotonic() - queued_at <= 2.0:
+                if self.require_extruder and self._extruder_ready != self._job_id:
+                    return
+                if not self._controller_action_client.server_is_ready():
+                    return
 
             self._pending_full_print_trajectory = None
             self._pending_full_print_queued_at = None
 
             # Reject old queued commands after communication loss.
-            if (
-                queued_at is None
-                or time.monotonic() - queued_at > 2.0
-            ):
-                self.get_logger().error(
-                    "UR16e full-print command expired."
-                )
+            if queued_at is None or time.monotonic() - queued_at > 2.0:
+                self.get_logger().error("UR16e full-print command expired.")
                 self._publish_execution_status("REJECTED_STALE_COMMAND")
 
             elif self._ur16e_full_job_trajectory_ok(trajectory):
@@ -688,9 +764,7 @@ class URcontrol(Node):
                 self._send_controller_action(trajectory)
 
             else:
-                self._publish_execution_status(
-                    "REJECTED_FULL_PRINT_VALIDATION"
-                )
+                self._publish_execution_status("REJECTED_FULL_PRINT_VALIDATION")
 
         if not self.ur16e_joint_only:
             self.robot.q = q.copy()
@@ -725,7 +799,9 @@ class URcontrol(Node):
             return
 
         if translation.size != 3 or not np.all(np.isfinite(translation)):
-            self.get_logger().error("Forward kinematics returned an invalid translation.")
+            self.get_logger().error(
+                "Forward kinematics returned an invalid translation."
+            )
             return
 
         self.current_xyz = translation * 1000.0
@@ -746,9 +822,7 @@ class URcontrol(Node):
             return
 
         if self.toggle_log:
-            print(
-                "RECEIVED JOINT TARGET:\n---\nDuration: {}s".format(self.duration)
-            )
+            print("RECEIVED JOINT TARGET:\n---\nDuration: {}s".format(self.duration))
             for i, angle in enumerate(q_degrees):
                 print(f"Q{i + 1}: {angle:.2f} deg")
             print("---")
@@ -777,15 +851,12 @@ class URcontrol(Node):
             return
 
         if data.linear.z < 0.0:
-            self.get_logger().error(
-                "Rejected target pose with negative Z coordinate."
-            )
+            self.get_logger().error("Rejected target pose with negative Z coordinate.")
             return
 
         # Legacy point-pose interface uses millimetres and Euler degrees.
         x, y, z = [
-            value / 1000.0
-            for value in (data.linear.x, data.linear.y, data.linear.z)
+            value / 1000.0 for value in (data.linear.x, data.linear.y, data.linear.z)
         ]
 
         q = self.find_q_pose(
@@ -829,7 +900,9 @@ class URcontrol(Node):
             return False
 
         if not self._joint_limits_satisfied(q_array):
-            self.get_logger().error("Rejected robot command outside model joint limits.")
+            self.get_logger().error(
+                "Rejected robot command outside model joint limits."
+            )
             return False
 
         if not self._is_valid_duration(self.duration):
@@ -865,6 +938,9 @@ class URcontrol(Node):
     def get_joint_trajectory(self, msg):
         """Forward a validated trajectory through the existing controller."""
 
+        if self._stopping:
+            self.get_logger().error("Rejected trajectory: shutdown/stop in progress")
+            return
         # Never overlap controller goals.
         if self._action_pending or self._active_action_goal is not None:
             self.get_logger().error(
@@ -873,8 +949,7 @@ class URcontrol(Node):
             return
 
         full_print = (
-            self.ur16e_joint_only
-            and self.ur16e_execution_profile == "full_print"
+            self.ur16e_joint_only and self.ur16e_execution_profile == "full_print"
         )
 
         # A full print can only be submitted once per node session.
@@ -899,9 +974,11 @@ class URcontrol(Node):
             # processing a large 16081-point ROS message.
             self._pending_full_print_trajectory = trajectory
             self._pending_full_print_queued_at = time.monotonic()
+            self._job_id = trajectory_id(trajectory)
+            self._extruder_ready = ""
 
             self._publish_execution_status(
-                "WAITING_FOR_JOINT_STATE"
+                "PREPARING" if self.require_extruder else "WAITING_FOR_JOINT_STATE"
             )
 
             self.get_logger().info(
@@ -956,6 +1033,14 @@ class URcontrol(Node):
         previous_time = -1.0
 
         for point_index, source_point in enumerate(msg.points):
+            if self.ur16e_joint_only and (
+                source_point.accelerations or source_point.effort
+            ):
+                self.get_logger().error(
+                    "UR16e accepts position/velocity trajectories only; "
+                    "accelerations and effort must be empty"
+                )
+                return None
             if len(source_point.positions) != len(JOINT_NAMES):
                 self.get_logger().error(
                     f"Rejected JointTrajectory point {point_index}: "
@@ -1069,10 +1154,90 @@ class URcontrol(Node):
         msg = String()
         msg.data = text
         self.execution_status_pub_.publish(msg)
+        self._status = text
+        self._publish_execution_sample()
+
+    def _publish_execution_sample(self, **extra):
+        payload = dict(
+            run_id=self._run_id,
+            job_id=self._job_id,
+            status=self._status,
+            progress_sec=self._progress,
+            scaling=self._scaling,
+            stamp_sec=self.get_clock().now().nanoseconds * 1e-9,
+        )
+        payload.update(extra)
+        self.execution_sample_pub_.publish(
+            String(data=json.dumps(payload, allow_nan=False))
+        )
+
+    def _scaling_callback(self, msg):
+        value = float(msg.data) / 100.0  # UR broadcaster publishes percent.
+        if math.isfinite(value) and 0 <= value <= 1:
+            self._scaling = value
+            self._scaling_received = time.monotonic()
+
+    def _extruder_state_callback(self, msg):
+        try:
+            state = json.loads(msg.data)
+            if state["run_id"] != self._run_id or state["job_id"] != self._job_id:
+                return
+            self._last_extruder_state = time.monotonic()
+            if state["status"] == "READY":
+                self._extruder_ready = self._job_id
+            elif self.require_extruder and state["status"] == "FAULT":
+                self.begin_stop("extruder fault: " + state.get("reason", "unknown"))
+        except (ValueError, KeyError, TypeError):
+            self.get_logger().error("Malformed extruder state")
+
+    def _execution_watchdog(self):
+        if self._active_action_goal is not None:
+            if self.require_extruder and (
+                self._last_extruder_state is None
+                or time.monotonic() - self._last_extruder_state > 0.5
+            ):
+                self._request_action_cancel("extruder heartbeat lost")
+            if (
+                self._last_action_feedback is not None
+                and time.monotonic() - self._last_action_feedback > 1.0
+            ):
+                self._request_action_cancel("controller feedback lost")
+        elif self._action_pending and self._goal_sent_at is not None:
+            if (
+                time.monotonic() - self._goal_sent_at > 10
+                and not self._cancel_requested
+            ):
+                self._request_action_cancel("controller acceptance timed out")
+
+    def begin_stop(self, reason):
+        self._stopping = True
+        self._pending_full_print_trajectory = None
+        self._pending_full_print_queued_at = None
+        self._publish_execution_status("STOPPING")
+        if self._action_pending or self._active_action_goal is not None:
+            self._request_action_cancel(reason)
+
+    def stop_and_wait(self, timeout=3.0):
+        self.begin_stop("process shutdown")
+        deadline = time.monotonic() + timeout
+        while rclpy.ok() and time.monotonic() < deadline:
+            if not self._action_pending and self._active_action_goal is None:
+                return True
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if self._action_pending or self._active_action_goal is not None:
+            self.get_logger().error(
+                "Controller termination unconfirmed; use pendant stop"
+            )
+            return False
+        return True
 
     def _send_controller_action(self, trajectory: JointTrajectory) -> None:
         """Send once, with acceptance and result feedback instead of topic fire-and-forget."""
-        if self._action_pending or self._active_action_goal is not None:
+        if (
+            self._stopping
+            or self._action_pending
+            or self._active_action_goal is not None
+        ):
             self.get_logger().error("Rejected duplicate action trajectory.")
             return
         if not self._controller_action_client.wait_for_server(timeout_sec=0.0):
@@ -1085,6 +1250,16 @@ class URcontrol(Node):
 
         goal = FollowJointTrajectory.Goal()
         goal.trajectory = trajectory
+        self._job_id = trajectory_id(trajectory)
+        self._progress = 0.0
+        self._phase = ControllerPhase(
+            [0.0]
+            + [self._duration_to_seconds(p.time_from_start) for p in trajectory.points],
+            [self.current_q.tolist()] + [p.positions for p in trajectory.points],
+            [[0.0] * 6] + [p.velocities or [0.0] * 6 for p in trajectory.points],
+        )
+        self._goal_sent_at = time.monotonic()
+        self._last_action_feedback = self._goal_sent_at
         self._action_goal_duration_sec = self._duration_to_seconds(
             trajectory.points[-1].time_from_start
         )
@@ -1105,7 +1280,7 @@ class URcontrol(Node):
             self._action_target_q = None
             # Prevent accidental replay of a complete print job.
             # Restarting the execution node explicitly rearms it.
-            self._ur16e_full_job_consumed = False
+            self._ur16e_full_job_consumed = True
             self._publish_execution_status("ERROR_SENDING_GOAL")
             self.get_logger().error(f"Failed to send trajectory action goal: {exc}")
 
@@ -1157,16 +1332,61 @@ class URcontrol(Node):
         if self._active_action_goal is None:
             return
         feedback = feedback_msg.feedback
-        # This is controller feedback, NOT permission to actuate the motor.
-        elapsed_s = self._duration_to_seconds(feedback.desired.time_from_start)
-        if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
+        self._last_action_feedback = time.monotonic()
+        names = list(feedback.joint_names)
+        if (
+            len(names) != 6
+            or set(names) != set(JOINT_NAMES)
+            or len(feedback.desired.positions) != 6
+        ):
+            self._request_action_cancel(
+                "invalid controller feedback joint names/positions"
+            )
             return
+        order = [names.index(name) for name in JOINT_NAMES]
+        desired = [feedback.desired.positions[i] for i in order]
+        raw_time = self._duration_to_seconds(feedback.desired.time_from_start)
+        stamp = feedback.header.stamp.sec + feedback.header.stamp.nanosec * 1e-9
+        scaled = "/scaled_joint_trajectory_controller/" in self.controller_action_name
+        fresh_scaling = (
+            self._scaling_received is not None
+            and time.monotonic() - self._scaling_received < 0.5
+        )
+        if scaled and self.require_extruder and not fresh_scaling:
+            self._request_action_cancel("speed scaling feedback missing/stale")
+            return
+        try:
+            elapsed_s = self._phase.sample(
+                stamp, raw_time, desired, self._scaling if scaled else 1.0
+            )
+        except ValueError as exc:
+            self._request_action_cancel(str(exc))
+            return
+        self._progress = elapsed_s
+        actual = list(getattr(getattr(feedback, "actual", None), "positions", []))
+        if len(actual) == 6:
+            actual = [actual[i] for i in order]
+        tracking_error = (
+            float(np.max(np.abs(np.asarray(actual) - np.asarray(desired))))
+            if len(actual) == len(desired) == 6
+            else None
+        )
+        self._publish_execution_sample(
+            raw_desired_time=raw_time,
+            controller_stamp=stamp,
+            phase_rate=self._scaling if scaled else 1.0,
+            desired_joints=desired,
+            actual_joints=actual,
+            max_joint_tracking_error_rad=tracking_error,
+        )
         msg = Float32()
         msg.data = float(elapsed_s)
         self.execution_progress_pub_.publish(msg)
         now_ns = self.get_clock().now().nanoseconds
-        if (self._action_last_log_ns is None or
-                now_ns - self._action_last_log_ns >= 15_000_000_000):
+        if (
+            self._action_last_log_ns is None
+            or now_ns - self._action_last_log_ns >= 15_000_000_000
+        ):
             self._action_last_log_ns = now_ns
             self.get_logger().info(
                 "Controller feedback: desired trajectory time "
@@ -1191,12 +1411,18 @@ class URcontrol(Node):
         self.is_moving = False
         self.target_q = None
         self._action_target_q = None
-        if (status == GoalStatus.STATUS_SUCCEEDED and
-                error_code == FollowJointTrajectory.Result.SUCCESSFUL):
-            self.get_logger().info("Controller confirmed AtomSlicer trajectory SUCCEEDED.")
+        if (
+            status == GoalStatus.STATUS_SUCCEEDED
+            and error_code == FollowJointTrajectory.Result.SUCCESSFUL
+        ):
+            self.get_logger().info(
+                "Controller confirmed AtomSlicer trajectory SUCCEEDED."
+            )
             self._publish_execution_status("SUCCEEDED")
         elif status == GoalStatus.STATUS_CANCELED:
-            self.get_logger().warn("Controller reported AtomSlicer trajectory CANCELED.")
+            self.get_logger().warn(
+                "Controller reported AtomSlicer trajectory CANCELED."
+            )
             self._publish_execution_status("CANCELED")
         else:
             self.get_logger().error(
@@ -1213,9 +1439,7 @@ class URcontrol(Node):
             self._pending_full_print_trajectory = None
             self._pending_full_print_queued_at = None
             self._publish_execution_status("CANCELED_QUEUED")
-            self.get_logger().warn(
-                "Canceled queued full-print trajectory."
-            )
+            self.get_logger().warn("Canceled queued full-print trajectory.")
             return
 
         self._request_action_cancel("ROS cancellation request")
@@ -1234,9 +1458,17 @@ class URcontrol(Node):
             return
         self._cancel_requested = True
         self._publish_execution_status("CANCEL_REQUESTED")
-        self.get_logger().warn(f"Requesting controller trajectory cancellation: {reason}")
-        future = self._active_action_goal.cancel_goal_async()
-        future.add_done_callback(self._on_cancel_response)
+        self.get_logger().warn(
+            f"Requesting controller trajectory cancellation: {reason}"
+        )
+        try:
+            future = self._active_action_goal.cancel_goal_async()
+            future.add_done_callback(self._on_cancel_response)
+        except Exception as exc:
+            self.get_logger().error(
+                f"Controller cancel failed: {exc}; use pendant stop"
+            )
+            self._publish_execution_status("CANCEL_ERROR")
 
     def _on_cancel_response(self, future) -> None:
         try:
@@ -1264,10 +1496,7 @@ class URcontrol(Node):
         pitch = np.deg2rad(ry)
         yaw = np.deg2rad(rz)
 
-        desired_pose = (
-            sm.SE3(x, y, z)
-            * sm.SE3.RPY(roll, pitch, yaw, order="zyx")
-        )
+        desired_pose = sm.SE3(x, y, z) * sm.SE3.RPY(roll, pitch, yaw, order="zyx")
 
         starting_q = np.asarray(self.robot.q, dtype=float).copy()
         return self.solve_ik(desired_pose, starting_q)
@@ -1307,8 +1536,17 @@ class URcontrol(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    from rclpy.signals import SignalHandlerOptions
+    import signal
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = URcontrol()
+
+    def interrupted(_signum, _frame):
+        node.shutdown_requested = True
+
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
 
     try:
         while rclpy.ok() and not node.shutdown_requested:
@@ -1316,8 +1554,12 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        node.stop_and_wait()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

@@ -6,5 +6,6 @@
 #include "sdf.h"
 
 namespace Snapper {
-    void snap(std::vector<Vec3> &atoms, float layerHeight, const SDF &sdf, const std::vector<std::array<Vec3, 3>> &triangles);
+void snap(std::vector<Vec3> &atoms, float layerHeight, const SDF &sdf,
+          const std::vector<std::array<Vec3, 3>> &triangles);
 }

@@ -8,14 +8,14 @@
 
 namespace Infill {
 enum Type {
-    Full = 0,
-    Hollow = 1,
-    Grid = 2,
-    Cubic = 3,
-    Gyroid = 4,
+  Full = 0,
+  Hollow = 1,
+  Grid = 2,
+  Cubic = 3,
+  Gyroid = 4,
 };
 
 std::string infillToString(Type infill);
 
 void generate(SDF &sdf, Type type, float depositionWidth);
-};
+}; // namespace Infill

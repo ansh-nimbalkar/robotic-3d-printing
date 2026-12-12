@@ -1,0 +1,32 @@
+gcode_sha256: 92e9268821d85bcc5960b4ddd68765e686d35d86871d9f56c1f32229cec33c9d
+description: OFFLINE proposed transform; check against the physical bed before use
+parent_frame: base
+child_frame: print_frame
+robot_type: ur16e
+robot_calibration_hash: calib_912036121568766846
+created_utc: '2026-12-12T12:31:22.801640+00:00'
+source_path: /home/ansh/Desktop/thesis/robotic-3d-printing/calibration/print_frame.mapped_contacts.yaml
+source_sha256: e3bbc54ad6d7acf0e138b78e5347b068cf0c58dc09fd5c3c5a2a3556b7c68319
+translation_m:
+- -0.6302981400930959
+- -0.38061203971156454
+- 0.1011888542337065
+rotation_xyzw:
+- 0.0030689494009509596
+- 0.0040599938392273036
+- 1.6284987213546444e-05
+- 0.9999870487833327
+rms_3d_mm: 0.0711332260404637
+max_3d_mm: 0.13136680787331387
+rms_surface_mm: 0.06790102039668883
+max_surface_mm: 0.1312239511291359
+bed_tilt_deg: 0.5832048887322872
+point_count: 9
+xy_span_mm:
+- 175.0
+- 175.0
+raw_gcode_center_xyz_mm:
+- 150.00000749999998
+- 146.5
+- 0.24
+annotated_waypoint_count: 16077

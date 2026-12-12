@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://wiki.ros.org/xacro" name="ur16e">
+  <!-- Only used with the official fake driver; matches the local simulator. -->
+  <xacro:arg name="initial_positions_file" default="$(find move_robot)/config/fake_initial_positions.yaml"/>
+  <xacro:include filename="$(find ur_description)/urdf/ur.urdf.xacro"/>
+</robot>

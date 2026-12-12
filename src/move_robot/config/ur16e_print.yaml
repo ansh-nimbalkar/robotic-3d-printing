@@ -1,0 +1,38 @@
+# Working UR16e setup from 16 November 2026. Reprobe after moving the bed.
+# An empty calibration_file selects the packaged robot calibration.
+# steps_per_mm retains the session setting; measure before changing hardware.
+robot:
+  ip: 192.168.0.100
+  calibration_file: ''
+tool:
+  tip_offset_mm:
+  - -65.73
+  - 3.56
+  - 99.38
+  tcp_to_tool_rpy_deg:
+  - 180.0
+  - 0.0
+  - -35.001367837
+bed:
+  translation_m:
+  - -0.6302981400930959
+  - -0.38061203971156454
+  - 0.1011888542337065
+  quaternion_xyzw:
+  - 0.0030689494009509596
+  - 0.0040599938392273036
+  - 1.6284987213546444e-05
+  - 0.9999870487833327
+printing:
+  speed_multiplier: 1.0
+  extrusion_scale: 1.0
+  steps_per_mm: 221.43
+  approach_duration_sec: 5.0
+  initial_joints_deg:
+  - 5.0
+  - -49.0
+  - 87.0
+  - -129.0
+  - -90.0
+  - 5.0
+  serial_device: /dev/ttyACM0

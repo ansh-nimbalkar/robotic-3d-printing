@@ -131,10 +131,10 @@ class UR10eKinematics:
         try:
             qlim = np.asarray(self.robot.qlim, dtype=float)
         except (AttributeError, TypeError, ValueError):
-            return True
+            return False
 
         if qlim.shape != (2, len(JOINT_NAMES)):
-            return True
+            return False
 
         tolerance = 1e-9
         lower = qlim[0, :]
@@ -192,7 +192,9 @@ class UR10eKinematics:
             if q is None:
                 continue
 
-            if any(np.allclose(q, existing, atol=1e-12, rtol=0.0) for existing in unique):
+            if any(
+                np.allclose(q, existing, atol=1e-12, rtol=0.0) for existing in unique
+            ):
                 continue
 
             unique.append(q.copy())
@@ -223,19 +225,14 @@ class UR10eKinematics:
         default of 1e-6 because reachability is independently verified using
         Cartesian FK tolerances after every solve.
         """
-        if (
-            not math.isfinite(residual_tolerance)
-            or residual_tolerance <= 0.0
-        ):
+        if not math.isfinite(residual_tolerance) or residual_tolerance <= 0.0:
             raise ValueError("residual_tolerance must be finite and > 0")
         if iteration_limit < 1:
             raise ValueError("iteration_limit must be >= 1")
 
         seeds = self._unique_seeds((seed_q, *tuple(fallback_seeds)))
         if not seeds:
-            return IKSolveResult(
-                False, None, "", -1, "No valid IK seed", None
-            )
+            return IKSolveResult(False, None, "", -1, "No valid IK seed", None)
 
         failure_reasons: list[str] = []
 
@@ -316,7 +313,6 @@ class UR10eKinematics:
             None,
         )
 
-
     def optimise_equivalent_joint_path(
         self,
         q_path: Sequence[Sequence[float]],
@@ -350,34 +346,23 @@ class UR10eKinematics:
         path = np.asarray(q_path, dtype=float)
 
         if path.ndim != 2 or path.shape[1] != len(JOINT_NAMES):
-            raise ValueError(
-                f"q_path must have shape (N, {len(JOINT_NAMES)})"
-            )
+            raise ValueError(f"q_path must have shape (N, {len(JOINT_NAMES)})")
         if path.shape[0] == 0:
             raise ValueError("q_path must not be empty")
         if not np.all(np.isfinite(path)):
             raise ValueError("q_path contains non-finite joint values")
-        if (
-            not math.isfinite(warning_threshold_rad)
-            or warning_threshold_rad <= 0.0
-        ):
-            raise ValueError(
-                "warning_threshold_rad must be finite and > 0"
-            )
+        if not math.isfinite(warning_threshold_rad) or warning_threshold_rad <= 0.0:
+            raise ValueError("warning_threshold_rad must be finite and > 0")
 
         anchor = None
         if initial_q is not None:
             anchor = self.validate_joint_vector(initial_q)
             if anchor is None:
-                raise ValueError(
-                    "initial_q must be a finite six-joint vector"
-                )
+                raise ValueError("initial_q must be a finite six-joint vector")
 
         qlim = np.asarray(self.robot.qlim, dtype=float)
         if qlim.shape != (2, len(JOINT_NAMES)):
-            raise RuntimeError(
-                "UR10e joint limits are unavailable or malformed"
-            )
+            raise RuntimeError("UR10e joint limits are unavailable or malformed")
 
         period = 2.0 * math.pi
         tolerance = 1e-9
@@ -395,12 +380,8 @@ class UR10eKinematics:
                 if not (math.isfinite(lower) and math.isfinite(upper)):
                     candidates = np.array([value], dtype=float)
                 else:
-                    k_min = math.ceil(
-                        (lower - value - tolerance) / period
-                    )
-                    k_max = math.floor(
-                        (upper - value + tolerance) / period
-                    )
+                    k_min = math.ceil((lower - value - tolerance) / period)
+                    k_max = math.floor((upper - value + tolerance) / period)
                     candidates = np.array(
                         [
                             value + k * period
@@ -422,9 +403,7 @@ class UR10eKinematics:
 
                 # Remove numerically duplicated candidates and keep a stable
                 # ascending ordering for deterministic backtracking.
-                candidates = np.unique(
-                    np.round(candidates, decimals=12)
-                )
+                candidates = np.unique(np.round(candidates, decimals=12))
                 candidates_per_waypoint.append(candidates)
 
             # State cost is (maximum_step_so_far, sum_squared_steps,
@@ -443,12 +422,8 @@ class UR10eKinematics:
             backpointers: list[np.ndarray] = []
 
             for waypoint_index in range(1, path.shape[0]):
-                previous_candidates = candidates_per_waypoint[
-                    waypoint_index - 1
-                ]
-                current_candidates = candidates_per_waypoint[
-                    waypoint_index
-                ]
+                previous_candidates = candidates_per_waypoint[waypoint_index - 1]
+                current_candidates = candidates_per_waypoint[waypoint_index]
 
                 current_costs: list[tuple[float, float, float]] = []
                 current_backpointers = np.full(
@@ -457,9 +432,7 @@ class UR10eKinematics:
                     dtype=int,
                 )
 
-                for current_index, current_value in enumerate(
-                    current_candidates
-                ):
+                for current_index, current_value in enumerate(current_candidates):
                     best_cost = None
                     best_previous_index = -1
 
@@ -475,17 +448,12 @@ class UR10eKinematics:
                             previous_cost[2],
                         )
 
-                        if (
-                            best_cost is None
-                            or candidate_cost < best_cost
-                        ):
+                        if best_cost is None or candidate_cost < best_cost:
                             best_cost = candidate_cost
                             best_previous_index = previous_index
 
                     current_costs.append(best_cost)
-                    current_backpointers[current_index] = (
-                        best_previous_index
-                    )
+                    current_backpointers[current_index] = best_previous_index
 
                 backpointers.append(current_backpointers)
                 previous_costs = current_costs
@@ -503,18 +471,14 @@ class UR10eKinematics:
                 0,
                 -1,
             ):
-                selected_indices[waypoint_index - 1] = (
-                    backpointers[waypoint_index - 1][
-                        selected_indices[waypoint_index]
-                    ]
-                )
+                selected_indices[waypoint_index - 1] = backpointers[waypoint_index - 1][
+                    selected_indices[waypoint_index]
+                ]
 
-            for waypoint_index, candidate_index in enumerate(
-                selected_indices
-            ):
-                output[waypoint_index, joint_index] = (
-                    candidates_per_waypoint[waypoint_index][candidate_index]
-                )
+            for waypoint_index, candidate_index in enumerate(selected_indices):
+                output[waypoint_index, joint_index] = candidates_per_waypoint[
+                    waypoint_index
+                ][candidate_index]
 
         if path.shape[0] == 1:
             per_joint_max = np.zeros(len(JOINT_NAMES), dtype=float)
@@ -540,9 +504,7 @@ class UR10eKinematics:
         max_step_waypoint = int(step_waypoint_zero_based + 1)
         max_step = float(steps[step_waypoint_zero_based, joint_index])
         warning_count = int(
-            np.count_nonzero(
-                np.max(steps, axis=1) > warning_threshold_rad
-            )
+            np.count_nonzero(np.max(steps, axis=1) > warning_threshold_rad)
         )
 
         return JointPathContinuityResult(

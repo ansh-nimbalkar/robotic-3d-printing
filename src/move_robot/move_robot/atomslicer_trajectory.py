@@ -1,20 +1,9 @@
-"""AtomSlicer-to-UR10e trajectory planning adapter.
+"""Plan timed robot trajectories and extrusion schedules from AtomSlicer poses.
 
-Pipeline:
-
-    /atomslicer/tcp_poses (print-local, real scale)
-        -> TF into base_link
-        -> sequentially seeded nominal UR10e IK
-        -> independent FK verification
-        -> whole-path joint continuity normalisation
-        -> Cartesian/joint-limit-aware time parameterisation
-        -> cubic-spline waypoint velocities
-        -> /ur10e/target_joint_trajectory
-
-This node is a PLANNER, not a controller.  It never publishes directly to a UR
-controller topic.  The existing move_ur node remains the sole execution boundary
-and its accept_joint_trajectory_commands safety gate controls whether a validated
-trajectory is forwarded to fake or real hardware.
+The integrated UR16e launch supplies base-frame TF, calibrated kinematics and
+nozzle geometry. This node performs IK, continuity/FK checks, interpolation
+verification and bounded time parameterisation. It publishes complete jobs to
+move_ur, which remains the sole controller execution owner.
 """
 
 from __future__ import annotations
@@ -46,9 +35,12 @@ import tf2_ros
 
 from move_robot.atomslicer_feedrates import load_motion_timing
 from move_robot.atomslicer_extrusion_schedule import export_extrusion_schedule
-from move_robot.atomslicer_dwells import insert_stationary_dwells
+from move_robot.atomslicer_dwells import insert_stationary_dwells, refine_tool_motion
 from move_robot.ur10e_kinematics import JOINT_NAMES, UR10eKinematics
 from move_robot.ur16e_kinematics import UR16eKinematics
+from move_robot.atomslicer_job import trajectory_id
+from move_robot.atomslicer_job import atomic_json
+from move_robot.path_verification import verify_nozzle_path
 
 
 RELIABLE_QOS = QoSProfile(
@@ -140,6 +132,8 @@ class AtomSlicerTrajectory(Node):
         self.declare_parameter("base_frame", "base_link")
         # UR16e is offline-analysis-only at this stage; no controller publishing.
         self.declare_parameter("robot_model", "ur10e")
+        self.declare_parameter("kinematics_params_file", "")
+        self.declare_parameter("steps_per_mm", 0.0)
         self.declare_parameter("tf_timeout_sec", 1.0)
 
         # Full-resolution analysis is the default.  These two parameters are
@@ -281,6 +275,10 @@ class AtomSlicerTrajectory(Node):
         self.joint_state_topic = str(self.get_parameter("joint_state_topic").value)
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.robot_model = str(self.get_parameter("robot_model").value).strip().lower()
+        self.kinematics_params_file = str(
+            self.get_parameter("kinematics_params_file").value
+        )
+        self.steps_per_mm = float(self.get_parameter("steps_per_mm").value)
         self.tf_timeout_sec = float(self.get_parameter("tf_timeout_sec").value)
         self.analysis_stride = int(self.get_parameter("analysis_stride").value)
         self.max_poses = int(self.get_parameter("max_poses").value)
@@ -288,9 +286,7 @@ class AtomSlicerTrajectory(Node):
         self.ik_residual_tolerance = float(
             self.get_parameter("ik_residual_tolerance").value
         )
-        self.ik_iteration_limit = int(
-            self.get_parameter("ik_iteration_limit").value
-        )
+        self.ik_iteration_limit = int(self.get_parameter("ik_iteration_limit").value)
         self.fk_position_tolerance_m = float(
             self.get_parameter("fk_position_tolerance_m").value
         )
@@ -298,14 +294,10 @@ class AtomSlicerTrajectory(Node):
             float(self.get_parameter("fk_orientation_tolerance_deg").value)
         )
         self.continuity_warning_threshold_rad = float(
-            self.get_parameter(
-                "continuity_warning_threshold_rad"
-            ).value
+            self.get_parameter("continuity_warning_threshold_rad").value
         )
         self.continuity_joint_limit_margin_rad = float(
-            self.get_parameter(
-                "continuity_joint_limit_margin_rad"
-            ).value
+            self.get_parameter("continuity_joint_limit_margin_rad").value
         )
         self.continuity_csv_path = str(
             self.get_parameter("continuity_csv_path").value
@@ -325,16 +317,12 @@ class AtomSlicerTrajectory(Node):
             self.get_parameter("publish_joint_trajectory").value
         )
         self.ur16e_allow_trajectory_publication = bool(
-            self.get_parameter(
-                "ur16e_allow_trajectory_publication"
-            ).value
+            self.get_parameter("ur16e_allow_trajectory_publication").value
         )
         self.joint_trajectory_preview_csv = str(
             self.get_parameter("joint_trajectory_preview_csv").value
         ).strip()
-        self.print_speed_mm_s = float(
-            self.get_parameter("print_speed_mm_s").value
-        )
+        self.print_speed_mm_s = float(self.get_parameter("print_speed_mm_s").value)
         self.gcode_file = str(self.get_parameter("gcode_file").value).strip()
         self.extrusion_schedule_prefix = str(
             self.get_parameter("extrusion_schedule_prefix").value
@@ -372,9 +360,7 @@ class AtomSlicerTrajectory(Node):
         self.retiming_max_iterations = int(
             self.get_parameter("retiming_max_iterations").value
         )
-        self.retiming_margin = float(
-            self.get_parameter("retiming_margin").value
-        )
+        self.retiming_margin = float(self.get_parameter("retiming_margin").value)
         self.start_state_tolerance_rad = float(
             self.get_parameter("start_state_tolerance_rad").value
         )
@@ -392,9 +378,13 @@ class AtomSlicerTrajectory(Node):
         # Kinematics and runtime state
         # ------------------------------------------------------------------
         self.kinematics = (
-            UR16eKinematics() if self.robot_model == "ur16e" else UR10eKinematics()
+            UR16eKinematics(self.kinematics_params_file)
+            if self.robot_model == "ur16e"
+            else UR10eKinematics()
         )
         self.current_q: Optional[np.ndarray] = None
+        self._pending_publication = None
+        self._joint_received_at = None
         self.analysis_started = False
         self.analysis_complete = False
 
@@ -452,7 +442,7 @@ class AtomSlicerTrajectory(Node):
         )
         if self.robot_model == "ur16e":
             self.get_logger().warn(
-                "UR16e nominal DH model in use. "
+                f"UR16e kinematics: {self.kinematics.calibration_hash}. "
                 "Robot-specific calibration and collision verification "
                 "are required before physical execution. "
                 f"Trajectory publication enabled: {self.publish_joint_trajectory}."
@@ -502,6 +492,8 @@ class AtomSlicerTrajectory(Node):
         if self.robot_model not in ("ur10e", "ur16e"):
             raise ValueError("robot_model must be ur10e or ur16e")
         if self.robot_model == "ur16e":
+            if self.trajectory_command_topic.startswith("/ur10e/"):
+                self.trajectory_command_topic = "/ur16e/target_joint_trajectory"
             if self.base_frame != "base":
                 raise ValueError(
                     "UR16e nominal DH analysis requires base_frame:=base "
@@ -539,9 +531,7 @@ class AtomSlicerTrajectory(Node):
             not math.isfinite(self.continuity_warning_threshold_rad)
             or self.continuity_warning_threshold_rad <= 0.0
         ):
-            raise ValueError(
-                "continuity_warning_threshold_rad must be finite and > 0"
-            )
+            raise ValueError("continuity_warning_threshold_rad must be finite and > 0")
         if (
             not math.isfinite(self.continuity_joint_limit_margin_rad)
             or self.continuity_joint_limit_margin_rad < 0.0
@@ -562,9 +552,7 @@ class AtomSlicerTrajectory(Node):
             not math.isfinite(self.continuity_marker_size_m)
             or self.continuity_marker_size_m <= 0.0
         ):
-            raise ValueError(
-                "continuity_marker_size_m must be finite and > 0"
-            )
+            raise ValueError("continuity_marker_size_m must be finite and > 0")
         if not self.trajectory_command_topic:
             raise ValueError("trajectory_command_topic must not be empty")
         if self.extrusion_schedule_prefix and not self.gcode_file:
@@ -576,8 +564,10 @@ class AtomSlicerTrajectory(Node):
                 "insert_stationary_extrusion_dwells requires BOTH gcode_file "
                 "and extrusion_schedule_prefix so each dwell is audited"
             )
-        if (not math.isfinite(self.extrusion_scale_factor)
-                or self.extrusion_scale_factor <= 0.0):
+        if (
+            not math.isfinite(self.extrusion_scale_factor)
+            or self.extrusion_scale_factor <= 0.0
+        ):
             raise ValueError("extrusion_scale_factor must be finite and > 0")
         for name, value in (
             ("print_speed_mm_s", self.print_speed_mm_s),
@@ -590,34 +580,27 @@ class AtomSlicerTrajectory(Node):
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0")
 
-        if (
-            not 0.0 < self.joint_velocity_safety_factor <= 1.0
-            or not math.isfinite(self.joint_velocity_safety_factor)
+        if not 0.0 < self.joint_velocity_safety_factor <= 1.0 or not math.isfinite(
+            self.joint_velocity_safety_factor
         ):
             raise ValueError(
                 "joint_velocity_safety_factor must be finite and in (0, 1]"
             )
-        if (
-            not 0.0 < self.joint_acceleration_safety_factor <= 1.0
-            or not math.isfinite(self.joint_acceleration_safety_factor)
+        if not 0.0 < self.joint_acceleration_safety_factor <= 1.0 or not math.isfinite(
+            self.joint_acceleration_safety_factor
         ):
             raise ValueError(
                 "joint_acceleration_safety_factor must be finite and in (0, 1]"
             )
         if np.any(self.joint_velocity_limits_rad_s <= 0.0):
-            raise ValueError(
-                "joint_velocity_limits_rad_s must contain six values > 0"
-            )
+            raise ValueError("joint_velocity_limits_rad_s must contain six values > 0")
         if np.any(self.joint_acceleration_limits_rad_s2 <= 0.0):
             raise ValueError(
                 "joint_acceleration_limits_rad_s2 must contain six values > 0"
             )
         if self.retiming_max_iterations < 1:
             raise ValueError("retiming_max_iterations must be >= 1")
-        if (
-            not math.isfinite(self.retiming_margin)
-            or self.retiming_margin < 1.0
-        ):
+        if not math.isfinite(self.retiming_margin) or self.retiming_margin < 1.0:
             raise ValueError("retiming_margin must be finite and >= 1.0")
 
     @staticmethod
@@ -649,7 +632,9 @@ class AtomSlicerTrajectory(Node):
         return transform
 
     @staticmethod
-    def _quaternion_to_rotation(x: float, y: float, z: float, w: float) -> Optional[np.ndarray]:
+    def _quaternion_to_rotation(
+        x: float, y: float, z: float, w: float
+    ) -> Optional[np.ndarray]:
         q = np.array([x, y, z, w], dtype=float)
         if not np.all(np.isfinite(q)):
             return None
@@ -662,9 +647,21 @@ class AtomSlicerTrajectory(Node):
 
         return np.array(
             [
-                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-                [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-                [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y - z * w),
+                    2.0 * (x * z + y * w),
+                ],
+                [
+                    2.0 * (x * y + z * w),
+                    1.0 - 2.0 * (x * x + z * z),
+                    2.0 * (y * z - x * w),
+                ],
+                [
+                    2.0 * (x * z - y * w),
+                    2.0 * (y * z + x * w),
+                    1.0 - 2.0 * (x * x + y * y),
+                ],
             ],
             dtype=float,
         )
@@ -837,12 +834,8 @@ class AtomSlicerTrajectory(Node):
             minimum_value = float(np.min(joint_values))
             maximum_value = float(np.max(joint_values))
 
-            k_min = math.ceil(
-                (lower - minimum_value - tolerance) / period
-            )
-            k_max = math.floor(
-                (upper - maximum_value + tolerance) / period
-            )
+            k_min = math.ceil((lower - minimum_value - tolerance) / period)
+            k_max = math.floor((upper - maximum_value + tolerance) / period)
 
             if k_min > k_max:
                 raise RuntimeError(
@@ -853,11 +846,7 @@ class AtomSlicerTrajectory(Node):
             best_k = min(
                 range(k_min, k_max + 1),
                 key=lambda k: (
-                    abs(
-                        path[0, joint_index]
-                        + k * period
-                        - start[joint_index]
-                    ),
+                    abs(path[0, joint_index] + k * period - start[joint_index]),
                     abs(k),
                 ),
             )
@@ -916,12 +905,8 @@ class AtomSlicerTrajectory(Node):
             w1 = 2.0 * h_next + h_prev
             w2 = h_next + 2.0 * h_prev
 
-            velocities[index, use_harmonic] = (
-                (w1 + w2)
-                / (
-                    w1 / slope_prev[use_harmonic]
-                    + w2 / slope_next[use_harmonic]
-                )
+            velocities[index, use_harmonic] = (w1 + w2) / (
+                w1 / slope_prev[use_harmonic] + w2 / slope_next[use_harmonic]
             )
 
         return velocities
@@ -993,12 +978,10 @@ class AtomSlicerTrajectory(Node):
         velocities: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return whole-trajectory per-joint interpolation peaks."""
-        segment_velocity, segment_acceleration = (
-            cls._cubic_hermite_segment_peak_limits(
-                q_path,
-                times,
-                velocities,
-            )
+        segment_velocity, segment_acceleration = cls._cubic_hermite_segment_peak_limits(
+            q_path,
+            times,
+            velocities,
         )
 
         return (
@@ -1031,13 +1014,9 @@ class AtomSlicerTrajectory(Node):
         the geometric path and original legacy printing TF never change.
         """
         if not joint_path:
-            raise ValueError(
-                "Cannot build a trajectory from an empty joint path"
-            )
+            raise ValueError("Cannot build a trajectory from an empty joint path")
         if len(joint_path) != len(tcp_transforms):
-            raise ValueError(
-                "joint_path and tcp_transforms must have equal length"
-            )
+            raise ValueError("joint_path and tcp_transforms must have equal length")
 
         q_print = np.asarray(joint_path, dtype=float)
         if q_print.ndim != 2 or q_print.shape[1] != len(JOINT_NAMES):
@@ -1049,13 +1028,10 @@ class AtomSlicerTrajectory(Node):
             initial_q,
             dtype=float,
         ).reshape(-1)
-        if (
-            initial_q_array.size != len(JOINT_NAMES)
-            or not np.all(np.isfinite(initial_q_array))
+        if initial_q_array.size != len(JOINT_NAMES) or not np.all(
+            np.isfinite(initial_q_array)
         ):
-            raise ValueError(
-                "initial_q must contain six finite joint positions"
-            )
+            raise ValueError("initial_q must contain six finite joint positions")
 
         tcp_positions = np.asarray(
             [transform[:3, 3] for transform in tcp_transforms],
@@ -1072,8 +1048,7 @@ class AtomSlicerTrajectory(Node):
             raise ValueError("Effective print speed must be > 0")
 
         velocity_limits = (
-            self.joint_velocity_limits_rad_s
-            * self.joint_velocity_safety_factor
+            self.joint_velocity_limits_rad_s * self.joint_velocity_safety_factor
         )
 
         # Conservative, configurable software acceleration ceiling.
@@ -1086,9 +1061,7 @@ class AtomSlicerTrajectory(Node):
         # Internal state 0 is the actual measured robot state.  It is needed
         # for approach timing and spline derivatives, but it is not published
         # as a t=0 command point.
-        q_execution = np.vstack(
-            (initial_q_array, q_print)
-        )
+        q_execution = np.vstack((initial_q_array, q_print))
 
         segment_durations = np.zeros(
             q_execution.shape[0] - 1,
@@ -1098,19 +1071,13 @@ class AtomSlicerTrajectory(Node):
         # --------------------------------------------------------------
         # Approach segment
         # --------------------------------------------------------------
-        approach_delta_q = np.abs(
-            q_print[0] - initial_q_array
-        )
+        approach_delta_q = np.abs(q_print[0] - initial_q_array)
 
         # For a cubic segment whose endpoint velocities may be zero, peak
         # velocity can be up to 1.5 times the average secant velocity.  The
         # 1.5 factor makes the initial duration conservative before exact
         # spline validation.
-        approach_joint_floor = float(
-            np.max(
-                1.5 * approach_delta_q / velocity_limits
-            )
-        )
+        approach_joint_floor = float(np.max(1.5 * approach_delta_q / velocity_limits))
 
         segment_durations[0] = max(
             self.approach_duration_sec,
@@ -1143,9 +1110,11 @@ class AtomSlicerTrajectory(Node):
             dwell_floors = np.asarray(
                 minimum_stationary_segment_durations_s, dtype=float
             )
-            if (dwell_floors.shape != (q_print.shape[0] - 1,)
-                    or np.any(~np.isfinite(dwell_floors))
-                    or np.any(dwell_floors < 0.0)):
+            if (
+                dwell_floors.shape != (q_print.shape[0] - 1,)
+                or np.any(~np.isfinite(dwell_floors))
+                or np.any(dwell_floors < 0.0)
+            ):
                 raise ValueError("Invalid stationary-dwell duration vector")
         cartesian_segment_distances_mm = np.zeros(
             max(0, q_print.shape[0] - 1),
@@ -1155,28 +1124,18 @@ class AtomSlicerTrajectory(Node):
         for print_index in range(1, q_print.shape[0]):
             distance_mm = float(
                 np.linalg.norm(
-                    tcp_positions[print_index]
-                    - tcp_positions[print_index - 1]
+                    tcp_positions[print_index] - tcp_positions[print_index - 1]
                 )
                 * 1000.0
             )
 
-            delta_q = np.abs(
-                q_print[print_index]
-                - q_print[print_index - 1]
-            )
+            delta_q = np.abs(q_print[print_index] - q_print[print_index - 1])
 
-            dt_cartesian = (
-                distance_mm / segment_speed_limits_mm_s[print_index - 1]
-            )
+            dt_cartesian = distance_mm / segment_speed_limits_mm_s[print_index - 1]
 
             # Conservative initial joint-speed floor.  Exact cubic peak
             # velocity is validated below.
-            dt_joint = float(
-                np.max(
-                    1.5 * delta_q / velocity_limits
-                )
-            )
+            dt_joint = float(np.max(1.5 * delta_q / velocity_limits))
 
             if dwell_floors[print_index - 1] > 0.0:
                 # A stationary extruder event may ONLY be inserted between two
@@ -1197,9 +1156,7 @@ class AtomSlicerTrajectory(Node):
                 )
 
             segment_durations[print_index] = duration
-            cartesian_segment_distances_mm[
-                print_index - 1
-            ] = distance_mm
+            cartesian_segment_distances_mm[print_index - 1] = distance_mm
 
         initial_segment_durations = segment_durations.copy()
 
@@ -1221,6 +1178,14 @@ class AtomSlicerTrajectory(Node):
         final_segment_acceleration = None
         retiming_iterations = 0
 
+        # A fixed-tip reorientation must start/end at rest. Independent joint
+        # derivatives blended with a neighbouring translation can otherwise
+        # move the offset nozzle during an intended stationary-tip interval.
+        stationary_tip = cartesian_segment_distances_mm <= 1e-7
+        stop_transition_indices = (
+            np.flatnonzero(stationary_tip[:-1] != stationary_tip[1:]) + 2
+        )  # q_execution also contains the current state before q_print[0].
+
         # --------------------------------------------------------------
         # Stable local spline velocity + acceleration retiming.
         #
@@ -1230,9 +1195,7 @@ class AtomSlicerTrajectory(Node):
         # avoids the non-convergent boundary oscillation seen in the previous
         # single-segment retimer.
         # --------------------------------------------------------------
-        for iteration in range(
-            self.retiming_max_iterations + 1
-        ):
+        for iteration in range(self.retiming_max_iterations + 1):
             times = np.concatenate(
                 (
                     np.array([0.0], dtype=float),
@@ -1244,6 +1207,7 @@ class AtomSlicerTrajectory(Node):
                 q_execution,
                 times,
             )
+            velocities[stop_transition_indices] = 0.0
 
             (
                 segment_velocity,
@@ -1290,9 +1254,7 @@ class AtomSlicerTrajectory(Node):
                 )
 
             direct_scale = np.ones_like(velocity_ratio)
-            direct_scale[violating] = (
-                required_scale[violating] * self.retiming_margin
-            )
+            direct_scale[violating] = required_scale[violating] * self.retiming_margin
 
             # Expand each correction one segment in both directions because
             # PCHIP-style knot velocities are shared by neighbouring segments.
@@ -1316,9 +1278,7 @@ class AtomSlicerTrajectory(Node):
             or final_segment_velocity is None
             or final_segment_acceleration is None
         ):
-            raise RuntimeError(
-                "Internal trajectory retiming state is incomplete"
-            )
+            raise RuntimeError("Internal trajectory retiming state is incomplete")
 
         times = np.concatenate(
             (
@@ -1356,12 +1316,8 @@ class AtomSlicerTrajectory(Node):
             q_execution.shape[0],
         ):
             point = JointTrajectoryPoint()
-            point.positions = (
-                q_execution[execution_index].tolist()
-            )
-            point.velocities = (
-                final_velocities[execution_index].tolist()
-            )
+            point.positions = q_execution[execution_index].tolist()
+            point.velocities = final_velocities[execution_index].tolist()
 
             self._set_ros_duration(
                 point.time_from_start,
@@ -1373,25 +1329,17 @@ class AtomSlicerTrajectory(Node):
         final_print_durations = segment_durations[1:]
 
         if final_print_durations.size:
-            min_print_dt = float(
-                np.min(final_print_durations)
-            )
-            max_print_dt = float(
-                np.max(final_print_durations)
-            )
+            min_print_dt = float(np.min(final_print_durations))
+            max_print_dt = float(np.max(final_print_durations))
 
             segment_cartesian_speeds = np.divide(
                 cartesian_segment_distances_mm,
                 final_print_durations,
-                out=np.zeros_like(
-                    cartesian_segment_distances_mm
-                ),
+                out=np.zeros_like(cartesian_segment_distances_mm),
                 where=final_print_durations > 0.0,
             )
 
-            max_cartesian_speed_mm_s = float(
-                np.max(segment_cartesian_speeds)
-            )
+            max_cartesian_speed_mm_s = float(np.max(segment_cartesian_speeds))
         else:
             min_print_dt = 0.0
             max_print_dt = 0.0
@@ -1411,41 +1359,29 @@ class AtomSlicerTrajectory(Node):
         return TrajectoryTimingResult(
             trajectory=trajectory,
             total_time_sec=float(times[-1]),
-            effective_print_speed_mm_s=(
-                effective_print_speed_mm_s
-            ),
-            approach_duration_sec=float(
-                segment_durations[0]
-            ),
-            min_print_segment_duration_sec=(
-                min_print_dt
-            ),
-            max_print_segment_duration_sec=(
-                max_print_dt
-            ),
-            max_cartesian_speed_mm_s=(
-                max_cartesian_speed_mm_s
-            ),
+            effective_print_speed_mm_s=(effective_print_speed_mm_s),
+            approach_duration_sec=float(segment_durations[0]),
+            min_print_segment_duration_sec=(min_print_dt),
+            max_print_segment_duration_sec=(max_print_dt),
+            max_cartesian_speed_mm_s=(max_cartesian_speed_mm_s),
             max_joint_velocity_rad_s=max_velocity,
             max_joint_acceleration_rad_s2=max_acceleration,
             retiming_iterations=retiming_iterations,
-            retimed_segment_count=int(
-                np.count_nonzero(retimed_mask)
-            ),
-            max_local_time_scale=float(
-                np.max(local_scale)
-            ),
+            retimed_segment_count=int(np.count_nonzero(retimed_mask)),
+            max_local_time_scale=float(np.max(local_scale)),
             max_joint_accel_limit_ratio=maximum_acceleration_ratio,
             feedrate_mode=(
                 "G-code per move" if segment_feedrates_mm_s is not None else "uniform"
             ),
             min_segment_speed_target_mm_s=(
                 float(np.min(segment_speed_limits_mm_s))
-                if segment_speed_limits_mm_s.size else effective_print_speed_mm_s
+                if segment_speed_limits_mm_s.size
+                else effective_print_speed_mm_s
             ),
             max_segment_speed_target_mm_s=(
                 float(np.max(segment_speed_limits_mm_s))
-                if segment_speed_limits_mm_s.size else effective_print_speed_mm_s
+                if segment_speed_limits_mm_s.size
+                else effective_print_speed_mm_s
             ),
         )
 
@@ -1465,20 +1401,34 @@ class AtomSlicerTrajectory(Node):
         try:
             with temporary.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(["time_s", *[f"q_{n}_rad" for n in names],
-                                 *[f"dq_{n}_rad_s" for n in names]])
+                writer.writerow(
+                    [
+                        "time_s",
+                        *[f"q_{n}_rad" for n in names],
+                        *[f"dq_{n}_rad_s" for n in names],
+                    ]
+                )
                 previous = -1.0
                 for index, point in enumerate(trajectory.points):
                     if len(point.positions) != 6 or len(point.velocities) != 6:
                         raise ValueError(f"Malformed trajectory point {index}")
-                    timestamp = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
-                    if (not math.isfinite(timestamp) or timestamp <= previous
-                            or not np.all(np.isfinite(point.positions))
-                            or not np.all(np.isfinite(point.velocities))):
+                    timestamp = (
+                        point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+                    )
+                    if (
+                        not math.isfinite(timestamp)
+                        or timestamp <= previous
+                        or not np.all(np.isfinite(point.positions))
+                        or not np.all(np.isfinite(point.velocities))
+                    ):
                         raise ValueError(f"Invalid trajectory point {index}")
-                    writer.writerow([f"{timestamp:.9f}",
-                                     *[f"{v:.12f}" for v in point.positions],
-                                     *[f"{v:.12f}" for v in point.velocities]])
+                    writer.writerow(
+                        [
+                            f"{timestamp:.9f}",
+                            *[f"{v:.12f}" for v in point.positions],
+                            *[f"{v:.12f}" for v in point.velocities],
+                        ]
+                    )
                     previous = timestamp
             temporary.replace(path)
         finally:
@@ -1493,9 +1443,7 @@ class AtomSlicerTrajectory(Node):
         timing: TrajectoryTimingResult,
     ) -> None:
         self.get_logger().info("=" * 68)
-        self.get_logger().info(
-            "UR10e ATOMSLICER JOINT TRAJECTORY SUMMARY"
-        )
+        self.get_logger().info("UR10e ATOMSLICER JOINT TRAJECTORY SUMMARY")
         self.get_logger().info(
             f"Trajectory points:              {len(timing.trajectory.points)}"
         )
@@ -1562,11 +1510,11 @@ class AtomSlicerTrajectory(Node):
             f"{timing.max_joint_accel_limit_ratio:.4f}"
         )
         self.get_logger().info(
-            "Execution boundary topic:       "
-            f"{self.trajectory_command_topic}"
+            "Execution boundary topic:       " f"{self.trajectory_command_topic}"
         )
         self.get_logger().info("=" * 68)
 
+    @staticmethod
     def _shortest_angular_delta(delta_rad: float) -> float:
         """Return the signed shortest equivalent angular change in [-pi, pi]."""
         return math.atan2(math.sin(delta_rad), math.cos(delta_rad))
@@ -1595,11 +1543,7 @@ class AtomSlicerTrajectory(Node):
         Non-contiguous source poses are not compared because a missing
         reachability point would make the adjacent-step interpretation invalid.
         """
-        if not (
-            len(source_indices)
-            == len(joint_path)
-            == len(tcp_transforms)
-        ):
+        if not (len(source_indices) == len(joint_path) == len(tcp_transforms)):
             raise ValueError(
                 "Continuity diagnostics require aligned source indices, "
                 "joint solutions, and TCP transforms."
@@ -1616,10 +1560,7 @@ class AtomSlicerTrajectory(Node):
             previous_source_index = source_indices[path_index - 1]
             source_index = source_indices[path_index]
 
-            if (
-                source_index - previous_source_index
-                != self.analysis_stride
-            ):
+            if source_index - previous_source_index != self.analysis_stride:
                 skipped_noncontiguous_pairs += 1
                 continue
 
@@ -1646,18 +1587,10 @@ class AtomSlicerTrajectory(Node):
             lower_limit = float(qlim[0, joint_index])
             upper_limit = float(qlim[1, joint_index])
 
-            previous_lower_margin = (
-                float(q_previous[joint_index] - lower_limit)
-            )
-            previous_upper_margin = (
-                float(upper_limit - q_previous[joint_index])
-            )
-            current_lower_margin = (
-                float(q_current[joint_index] - lower_limit)
-            )
-            current_upper_margin = (
-                float(upper_limit - q_current[joint_index])
-            )
+            previous_lower_margin = float(q_previous[joint_index] - lower_limit)
+            previous_upper_margin = float(upper_limit - q_previous[joint_index])
+            current_lower_margin = float(q_current[joint_index] - lower_limit)
+            current_upper_margin = float(upper_limit - q_current[joint_index])
 
             minimum_limit_margin = min(
                 previous_lower_margin,
@@ -1667,12 +1600,10 @@ class AtomSlicerTrajectory(Node):
             )
 
             is_small_modulo_step = (
-                abs(wrapped_delta)
-                <= self.continuity_warning_threshold_rad
+                abs(wrapped_delta) <= self.continuity_warning_threshold_rad
             )
             is_near_joint_limit = (
-                minimum_limit_margin
-                <= self.continuity_joint_limit_margin_rad
+                minimum_limit_margin <= self.continuity_joint_limit_margin_rad
             )
 
             classification = (
@@ -1685,9 +1616,7 @@ class AtomSlicerTrajectory(Node):
             current_tcp = tcp_transforms[path_index]
 
             tcp_position_step_m = float(
-                np.linalg.norm(
-                    current_tcp[:3, 3] - previous_tcp[:3, 3]
-                )
+                np.linalg.norm(current_tcp[:3, 3] - previous_tcp[:3, 3])
             )
             tcp_orientation_step_rad = self._rotation_error_rad(
                 previous_tcp[:3, :3],
@@ -1728,9 +1657,7 @@ class AtomSlicerTrajectory(Node):
         if not self.continuity_csv_path:
             return None
 
-        output_path = Path(
-            self.continuity_csv_path
-        ).expanduser().resolve()
+        output_path = Path(self.continuity_csv_path).expanduser().resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         fieldnames = [
@@ -1773,52 +1700,29 @@ class AtomSlicerTrajectory(Node):
             for event in events:
                 writer.writerow(
                     {
-                        "previous_source_index":
-                            event.previous_source_index,
-                        "source_index":
-                            event.source_index,
-                        "classification":
-                            event.classification,
-                        "joint_index":
-                            event.joint_index,
-                        "joint_name":
-                            event.joint_name,
-                        "q_previous_rad":
-                            f"{event.q_previous_rad:.12f}",
-                        "q_current_rad":
-                            f"{event.q_current_rad:.12f}",
-                        "raw_delta_rad":
-                            f"{event.raw_delta_rad:.12f}",
-                        "raw_delta_deg":
-                            f"{math.degrees(event.raw_delta_rad):.9f}",
-                        "wrapped_delta_rad":
-                            f"{event.wrapped_delta_rad:.12f}",
-                        "wrapped_delta_deg":
-                            f"{math.degrees(event.wrapped_delta_rad):.9f}",
-                        "previous_lower_limit_margin_rad":
-                            f"{event.previous_lower_limit_margin_rad:.12f}",
-                        "previous_upper_limit_margin_rad":
-                            f"{event.previous_upper_limit_margin_rad:.12f}",
-                        "current_lower_limit_margin_rad":
-                            f"{event.current_lower_limit_margin_rad:.12f}",
-                        "current_upper_limit_margin_rad":
-                            f"{event.current_upper_limit_margin_rad:.12f}",
-                        "minimum_limit_margin_rad":
-                            f"{event.minimum_limit_margin_rad:.12f}",
-                        "tcp_position_step_m":
-                            f"{event.tcp_position_step_m:.12f}",
-                        "tcp_position_step_mm":
-                            f"{event.tcp_position_step_m * 1000.0:.9f}",
-                        "tcp_orientation_step_rad":
-                            f"{event.tcp_orientation_step_rad:.12f}",
-                        "tcp_orientation_step_deg":
-                            f"{math.degrees(event.tcp_orientation_step_rad):.9f}",
-                        "tcp_x_m":
-                            f"{event.tcp_x_m:.12f}",
-                        "tcp_y_m":
-                            f"{event.tcp_y_m:.12f}",
-                        "tcp_z_m":
-                            f"{event.tcp_z_m:.12f}",
+                        "previous_source_index": event.previous_source_index,
+                        "source_index": event.source_index,
+                        "classification": event.classification,
+                        "joint_index": event.joint_index,
+                        "joint_name": event.joint_name,
+                        "q_previous_rad": f"{event.q_previous_rad:.12f}",
+                        "q_current_rad": f"{event.q_current_rad:.12f}",
+                        "raw_delta_rad": f"{event.raw_delta_rad:.12f}",
+                        "raw_delta_deg": f"{math.degrees(event.raw_delta_rad):.9f}",
+                        "wrapped_delta_rad": f"{event.wrapped_delta_rad:.12f}",
+                        "wrapped_delta_deg": f"{math.degrees(event.wrapped_delta_rad):.9f}",
+                        "previous_lower_limit_margin_rad": f"{event.previous_lower_limit_margin_rad:.12f}",
+                        "previous_upper_limit_margin_rad": f"{event.previous_upper_limit_margin_rad:.12f}",
+                        "current_lower_limit_margin_rad": f"{event.current_lower_limit_margin_rad:.12f}",
+                        "current_upper_limit_margin_rad": f"{event.current_upper_limit_margin_rad:.12f}",
+                        "minimum_limit_margin_rad": f"{event.minimum_limit_margin_rad:.12f}",
+                        "tcp_position_step_m": f"{event.tcp_position_step_m:.12f}",
+                        "tcp_position_step_mm": f"{event.tcp_position_step_m * 1000.0:.9f}",
+                        "tcp_orientation_step_rad": f"{event.tcp_orientation_step_rad:.12f}",
+                        "tcp_orientation_step_deg": f"{math.degrees(event.tcp_orientation_step_rad):.9f}",
+                        "tcp_x_m": f"{event.tcp_x_m:.12f}",
+                        "tcp_y_m": f"{event.tcp_y_m:.12f}",
+                        "tcp_z_m": f"{event.tcp_z_m:.12f}",
                     }
                 )
 
@@ -1888,33 +1792,23 @@ class AtomSlicerTrajectory(Node):
         csv_path: Optional[Path],
     ) -> None:
         joint_limit_wraps = sum(
-            event.classification == "JOINT_LIMIT_WRAP"
-            for event in events
+            event.classification == "JOINT_LIMIT_WRAP" for event in events
         )
-        genuine_discontinuities = (
-            len(events) - joint_limit_wraps
-        )
+        genuine_discontinuities = len(events) - joint_limit_wraps
 
         self.get_logger().info("-" * 68)
         self.get_logger().info("JOINT CONTINUITY DIAGNOSTICS")
-        self.get_logger().info(
-            f"Warning steps analysed:         {len(events)}"
-        )
-        self.get_logger().info(
-            f"Joint-limit wrap events:       {joint_limit_wraps}"
-        )
+        self.get_logger().info(f"Warning steps analysed:         {len(events)}")
+        self.get_logger().info(f"Joint-limit wrap events:       {joint_limit_wraps}")
         self.get_logger().info(
             f"Genuine discontinuities:       {genuine_discontinuities}"
         )
         self.get_logger().info(
-            "Non-contiguous pairs skipped:   "
-            f"{skipped_noncontiguous_pairs}"
+            "Non-contiguous pairs skipped:   " f"{skipped_noncontiguous_pairs}"
         )
 
         if csv_path is not None:
-            self.get_logger().info(
-                f"Continuity CSV:                {csv_path}"
-            )
+            self.get_logger().info(f"Continuity CSV:                {csv_path}")
 
         if events and self.continuity_log_count > 0:
             worst_events = sorted(
@@ -1923,9 +1817,7 @@ class AtomSlicerTrajectory(Node):
                 reverse=True,
             )[: self.continuity_log_count]
 
-            self.get_logger().info(
-                "Worst continuity events:"
-            )
+            self.get_logger().info("Worst continuity events:")
             for event in worst_events:
                 self.get_logger().info(
                     "  "
@@ -1958,7 +1850,24 @@ class AtomSlicerTrajectory(Node):
         if not np.all(np.isfinite(q)):
             return
 
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp and abs(self.get_clock().now().nanoseconds * 1e-9 - stamp) > 0.5:
+            return
         self.current_q = q
+        self._joint_received_at = time.monotonic()
+        if self._pending_publication is not None:
+            trajectory, planned_start = self._pending_publication
+            self._pending_publication = None
+            drift = float(np.max(np.abs(q - planned_start)))
+            if drift > self.start_state_tolerance_rad:
+                self.get_logger().error(
+                    f"Robot moved while planning ({drift:.6f} rad); replan"
+                )
+                return
+            self.trajectory_command_pub.publish(trajectory)
+            self.get_logger().info(
+                "Published trajectory after a fresh post-plan joint sample"
+            )
 
     def _tcp_pose_callback(self, msg: PoseArray) -> None:
         # AtomSlicer republishes the same path periodically.  Analysis is
@@ -1973,6 +1882,11 @@ class AtomSlicerTrajectory(Node):
                 "TCP path received, but no complete /joint_states sample is available yet. "
                 "Waiting for the next path publication."
             )
+            return
+        if (
+            self._joint_received_at is None
+            or time.monotonic() - self._joint_received_at > 0.5
+        ):
             return
 
         if not msg.header.frame_id:
@@ -2011,9 +1925,7 @@ class AtomSlicerTrajectory(Node):
             # atomslicer_path_node republishes its PoseArray. Restart this node
             # explicitly after correcting the cause.
             self.analysis_complete = True
-            self.get_logger().error(
-                f"AtomSlicer planning aborted: {exc}"
-            )
+            self.get_logger().error(f"AtomSlicer planning aborted: {exc}")
             self.get_logger().error(
                 "Planner is now latched after failure; restart "
                 "atomslicer_trajectory to retry."
@@ -2048,9 +1960,7 @@ class AtomSlicerTrajectory(Node):
                 [[p.position.x, p.position.y, p.position.z] for p in msg.poses],
                 dtype=float,
             )
-            motion_timing = load_motion_timing(
-                self.gcode_file, source_positions_m
-            )
+            motion_timing = load_motion_timing(self.gcode_file, source_positions_m)
             segment_feedrates_mm_s = motion_timing.segment_feedrates_mm_s
             self.get_logger().info(
                 "G-code motion timing verified: "
@@ -2112,7 +2022,8 @@ class AtomSlicerTrajectory(Node):
                 failed_indices.append(source_index)
                 continue
 
-            base_from_tool = base_from_source @ source_from_tcp @ self.tool_transform
+            base_from_tcp = base_from_source @ source_from_tcp
+            base_from_tool = base_from_tcp @ self.tool_transform
             transformed_pose = self._matrix_to_pose(base_from_tool)
             transformed_array.poses.append(transformed_pose)
 
@@ -2142,10 +2053,7 @@ class AtomSlicerTrajectory(Node):
             if ik_result.solver == "ikine_LM":
                 python_solver_success_count += 1
 
-            if (
-                ik_result.residual is not None
-                and math.isfinite(ik_result.residual)
-            ):
+            if ik_result.residual is not None and math.isfinite(ik_result.residual):
                 max_solver_residual = max(
                     max_solver_residual,
                     float(ik_result.residual),
@@ -2174,17 +2082,17 @@ class AtomSlicerTrajectory(Node):
 
             if (
                 previous_reachable_source_index is not None
-                and source_index == previous_reachable_source_index + self.analysis_stride
+                and source_index
+                == previous_reachable_source_index + self.analysis_stride
             ):
                 raw_joint_step = float(np.max(np.abs(raw_q - previous_q)))
                 if raw_joint_step > max_raw_joint_step:
                     max_raw_joint_step = raw_joint_step
                     max_raw_joint_step_index = source_index
 
-
             self.reachable_source_indices.append(source_index)
             self.reachable_joint_solutions.append(q.copy())
-            reachable_tcp_transforms.append(base_from_tool.copy())
+            reachable_tcp_transforms.append(base_from_tcp.copy())
             reachable_points.append(self._point_from_pose(transformed_pose))
 
             previous_q = q.copy()
@@ -2212,9 +2120,7 @@ class AtomSlicerTrajectory(Node):
             warning_threshold_rad=self.continuity_warning_threshold_rad,
         )
 
-        self.reachable_joint_solutions = [
-            q.copy() for q in continuity_result.q_path
-        ]
+        self.reachable_joint_solutions = [q.copy() for q in continuity_result.q_path]
 
         # Whole-print +/-2*pi shifts do not change FK or any printing joint
         # delta.  Use that remaining freedom to place the complete path on the
@@ -2246,9 +2152,7 @@ class AtomSlicerTrajectory(Node):
                 reachable_tcp_transforms,
             )
         )
-        continuity_csv_path = self._write_continuity_csv(
-            continuity_events
-        )
+        continuity_csv_path = self._write_continuity_csv(continuity_events)
 
         # ------------------------------------------------------------------
         # Final trajectory generation / handoff to existing move_ur boundary
@@ -2286,18 +2190,14 @@ class AtomSlicerTrajectory(Node):
             )
         else:
             current_q_now = (
-                self.current_q.copy()
-                if self.current_q is not None
-                else None
+                self.current_q.copy() if self.current_q is not None else None
             )
             if current_q_now is None:
                 self.get_logger().error(
                     "JointTrajectory not generated: /joint_states became unavailable."
                 )
             else:
-                start_state_drift = float(
-                    np.max(np.abs(current_q_now - initial_q))
-                )
+                start_state_drift = float(np.max(np.abs(current_q_now - initial_q)))
                 if start_state_drift > self.start_state_tolerance_rad:
                     self.get_logger().error(
                         "JointTrajectory not generated: robot moved during planning; "
@@ -2320,12 +2220,14 @@ class AtomSlicerTrajectory(Node):
                             reachable_tcp_transforms,
                             motion_timing,
                         )
+                        if self.robot_model == "ur16e":
+                            dwell_plan = refine_tool_motion(
+                                dwell_plan, self.kinematics, self.tool_transform
+                            )
                         timed_q_path = list(dwell_plan.joint_positions)
                         timed_tcp_path = dwell_plan.tcp_transforms
                         timed_feedrates = dwell_plan.feedrates_mm_s
-                        dwell_duration_floors = (
-                            dwell_plan.minimum_segment_durations_s
-                        )
+                        dwell_duration_floors = dwell_plan.minimum_segment_durations_s
                         self.get_logger().info(
                             "Inserted %d stationary prime/retract dwell points "
                             "into robot motion timeline (NO stepper control)."
@@ -2340,14 +2242,45 @@ class AtomSlicerTrajectory(Node):
                         minimum_stationary_segment_durations_s=dwell_duration_floors,
                     )
                     self.generated_trajectory = timing_result.trajectory
+                    if self.robot_model == "ur16e":
+                        verification = verify_nozzle_path(
+                            self.kinematics.robot,
+                            timing_result.trajectory,
+                            initial_q,
+                            timed_tcp_path,
+                            self.tool_transform,
+                            self.fk_position_tolerance_m,
+                        )
+                        self.get_logger().info(
+                            f"Nozzle interpolation samples: {verification}"
+                        )
+                        self.get_logger().info(
+                            "First target joints [deg]: "
+                            + str(
+                                np.rad2deg(
+                                    timing_result.trajectory.points[0].positions
+                                ).tolist()
+                            )
+                        )
+                        if self.joint_trajectory_preview_csv:
+                            atomic_json(
+                                str(
+                                    Path(self.joint_trajectory_preview_csv).expanduser()
+                                )
+                                + ".verification.json",
+                                verification,
+                            )
                     self._export_joint_trajectory_csv(timing_result.trajectory)
 
                     if self.extrusion_schedule_prefix:
                         assert motion_timing is not None
-                        point_times = np.array([
-                            p.time_from_start.sec + p.time_from_start.nanosec * 1e-9
-                            for p in timing_result.trajectory.points
-                        ], dtype=float)
+                        point_times = np.array(
+                            [
+                                p.time_from_start.sec + p.time_from_start.nanosec * 1e-9
+                                for p in timing_result.trajectory.points
+                            ],
+                            dtype=float,
+                        )
                         report = export_extrusion_schedule(
                             self.extrusion_schedule_prefix,
                             self.gcode_file,
@@ -2355,6 +2288,8 @@ class AtomSlicerTrajectory(Node):
                             point_times,
                             extrusion_scale_factor=self.extrusion_scale_factor,
                             dwell_plan=dwell_plan,
+                            job_id=trajectory_id(timing_result.trajectory),
+                            steps_per_mm=self.steps_per_mm,
                         )
                         self.get_logger().info(
                             "Preview-only extrusion report exported: "
@@ -2370,12 +2305,12 @@ class AtomSlicerTrajectory(Node):
                         )
 
                     if self.publish_joint_trajectory:
-                        self.trajectory_command_pub.publish(
-                            timing_result.trajectory
+                        self._pending_publication = (
+                            timing_result.trajectory,
+                            initial_q.copy(),
                         )
                         self.get_logger().info(
-                            "Published validated AtomSlicer JointTrajectory to the "
-                            "existing move_ur execution boundary."
+                            "Trajectory ready; waiting for a fresh post-plan joint sample."
                         )
                     else:
                         self.get_logger().warn(
@@ -2400,7 +2335,9 @@ class AtomSlicerTrajectory(Node):
         percentage = 100.0 * reachable / total
 
         self.get_logger().info("=" * 68)
-        self.get_logger().info(f"{self.robot_model.upper()} ATOMSLICER REACHABILITY SUMMARY")
+        self.get_logger().info(
+            f"{self.robot_model.upper()} ATOMSLICER REACHABILITY SUMMARY"
+        )
         self.get_logger().info(f"Input TCP poses selected:      {total}")
         self.get_logger().info(f"Reachable:                     {reachable}")
         self.get_logger().info(f"Unreachable:                   {unreachable}")
@@ -2432,15 +2369,11 @@ class AtomSlicerTrajectory(Node):
             )
         )
         continuity_source_index = (
-            self.reachable_source_indices[
-                continuity_result.max_step_waypoint
-            ]
+            self.reachable_source_indices[continuity_result.max_step_waypoint]
             if self.reachable_source_indices
             else -1
         )
-        continuity_joint_name = JOINT_NAMES[
-            continuity_result.max_step_joint_index
-        ]
+        continuity_joint_name = JOINT_NAMES[continuity_result.max_step_joint_index]
 
         self.get_logger().info(
             "Max globally-normalised joint step: "
@@ -2465,10 +2398,7 @@ class AtomSlicerTrajectory(Node):
             f"{continuity_result.continuity_warning_count}"
         )
 
-        if (
-            continuity_result.continuity_warning_count
-            != len(continuity_events)
-        ):
+        if continuity_result.continuity_warning_count != len(continuity_events):
             self.get_logger().warn(
                 "Continuity warning-count mismatch: global optimiser reported "
                 f"{continuity_result.continuity_warning_count}, diagnostic pass "
@@ -2566,14 +2496,27 @@ class AtomSlicerTrajectory(Node):
 
 
 def main(args=None) -> None:
-    rclpy.init(args=args)
+    from rclpy.signals import SignalHandlerOptions
+    import signal
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = AtomSlicerTrajectory()
+    shutdown_requested = False
+
+    def interrupted(_signum, _frame):
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
 
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not shutdown_requested:
+            rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
     finally:
+        node._pending_publication = None
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

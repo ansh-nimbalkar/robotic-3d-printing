@@ -22,7 +22,77 @@ rclc_support_t support;
 rcl_allocator_t allocator;
 rcl_node_t node;
 
+#ifndef PRINT_ROS_DOMAIN_ID
+#define PRINT_ROS_DOMAIN_ID 91
+#endif
+
 float currentSpeed = 0.0;
+bool rosReady = false;
+bool supportReady = false, nodeReady = false, subscriptionReady = false, executorReady = false;
+unsigned long lastAgentCheckMs = 0;
+uint8_t agentPingFailures = 0;
+constexpr unsigned long AGENT_CHECK_INTERVAL_MS = 500;
+constexpr int AGENT_PING_TIMEOUT_MS = 50;
+constexpr uint8_t MAX_AGENT_PING_FAILURES = 3;
+
+void stopMotor() {
+  currentSpeed = 0.0f;
+  stepper.setSpeed(0.0f);
+}
+
+void destroyEntities() {
+  stopMotor();
+  if (supportReady)
+    rmw_uros_set_context_entity_destroy_session_timeout(
+        rcl_context_get_rmw_context(&support.context), 0);
+  if (executorReady)
+    rclc_executor_fini(&executor);
+  if (subscriptionReady)
+    rcl_subscription_fini(&subscriber, &node);
+  if (nodeReady)
+    rcl_node_fini(&node);
+  if (supportReady)
+    rclc_support_fini(&support);
+  executorReady = subscriptionReady = nodeReady = supportReady = rosReady = false;
+  agentPingFailures = 0;
+}
+
+void speed_callback(const void *msgin);
+
+bool createEntities() {
+  allocator = rcl_get_default_allocator();
+  support = {};
+  node = rcl_get_zero_initialized_node();
+  subscriber = rcl_get_zero_initialized_subscription();
+  executor = rclc_executor_get_zero_initialized_executor();
+  rcl_init_options_t options = rcl_get_zero_initialized_init_options();
+  if (rcl_init_options_init(&options, allocator) != RCL_RET_OK)
+    return false;
+  rcl_ret_t result = rcl_init_options_set_domain_id(&options, PRINT_ROS_DOMAIN_ID);
+  if (result == RCL_RET_OK)
+    result = rclc_support_init_with_options(&support, 0, NULL, &options, &allocator);
+  rcl_init_options_fini(&options);
+  if (result != RCL_RET_OK)
+    return false;
+  supportReady = true;
+  if (rclc_node_init_default(&node, "stepper_controller_node", "", &support) != RCL_RET_OK)
+    return false;
+  nodeReady = true;
+  rmw_qos_profile_t qos = rmw_qos_profile_default;
+  qos.depth = 1;
+  if (rclc_subscription_init(&subscriber, &node,
+                             ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32), "stepper/speed",
+                             &qos) != RCL_RET_OK)
+    return false;
+  subscriptionReady = true;
+  if (rclc_executor_init(&executor, &support.context, 1, &allocator) != RCL_RET_OK)
+    return false;
+  executorReady = true;
+  if (rclc_executor_add_subscription(&executor, &subscriber, &speed_msg, &speed_callback,
+                                     ON_NEW_DATA) != RCL_RET_OK)
+    return false;
+  return true;
+}
 
 // Stop if motor-speed commands stop arriving.
 constexpr unsigned long COMMAND_TIMEOUT_MS = 300;
@@ -40,132 +110,52 @@ void speed_callback(const void *msgin) {
   }
 
   lastSpeedCommandMs = millis();
+  agentPingFailures = 0;
 
   currentSpeed = inputSpeed;
   stepper.setSpeed(currentSpeed);
 }
 
 void setup() {
-  // Initialise stepper in a stopped state.
   stepper.setMaxSpeed(2000.0f * microStep);
-  stepper.setSpeed(0.0f);
-  currentSpeed = 0.0f;
-
-  // Configure the default USB serial micro-ROS transport.
-  // Do not print debugging messages to this serial interface.
+  stopMotor();
   set_microros_transports();
-
-  // Allow USB and the micro-ROS transport to initialise.
   delay(2000);
-
-  // Wait until the micro-ROS agent becomes available.
-  // No motor movement occurs while waiting.
-  while (rmw_uros_ping_agent(100, 3) != RMW_RET_OK) {
-    currentSpeed = 0.0f;
-    stepper.setSpeed(0.0f);
-    delay(250);
-  }
-
-  allocator = rcl_get_default_allocator();
-
-  // Explicitly use the same ROS domain as the real UR16e.
-  constexpr size_t ROS_DOMAIN = 91;
-
-  rcl_init_options_t init_options =
-      rcl_get_zero_initialized_init_options();
-
-  if (
-      rcl_init_options_init(&init_options, allocator)
-          != RCL_RET_OK ||
-      rcl_init_options_set_domain_id(&init_options, ROS_DOMAIN)
-          != RCL_RET_OK ||
-      rclc_support_init_with_options(
-          &support,
-          0,
-          NULL,
-          &init_options,
-          &allocator
-      ) != RCL_RET_OK
-  ) {
-      // Remain stopped if micro-ROS initialization fails.
-      currentSpeed = 0.0f;
-      stepper.setSpeed(0.0f);
-
-      while (true) {
-          delay(1000);
-      }
-  }
-
-  // Create the ROS node.
-  if (rclc_node_init_default(
-      &node,
-      "stepper_controller_node",
-      "",
-      &support
-  ) != RCL_RET_OK) {
-    while (true) {
-      stepper.setSpeed(0.0f);
-      delay(1000);
-    }
-  }
-
-  // Subscribe to the motor speed topic.
-  if (rclc_subscription_init_default(
-      &subscriber,
-      &node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
-      "stepper/speed"
-  ) != RCL_RET_OK) {
-    while (true) {
-      stepper.setSpeed(0.0f);
-      delay(1000);
-    }
-  }
-
-  // Initialise the executor.
-  if (rclc_executor_init(
-      &executor,
-      &support.context,
-      1,
-      &allocator
-  ) != RCL_RET_OK) {
-    while (true) {
-      stepper.setSpeed(0.0f);
-      delay(1000);
-    }
-  }
-
-  if (rclc_executor_add_subscription(
-      &executor,
-      &subscriber,
-      &speed_msg,
-      &speed_callback,
-      ON_NEW_DATA
-  ) != RCL_RET_OK) {
-    while (true) {
-      stepper.setSpeed(0.0f);
-      delay(1000);
-    }
-  }
-
-  // Ready, but motor remains stopped until
-  // valid commands arrive from ROS.
-  currentSpeed = 0.0f;
-  stepper.setSpeed(0.0f);
-  lastSpeedCommandMs = millis();
 }
 
 void loop() {
-  rclc_executor_spin_some(&executor, RCL_US_TO_NS(10));
-
-  if (
-    currentSpeed != 0.0f &&
-    (unsigned long)(millis() - lastSpeedCommandMs)
-      > COMMAND_TIMEOUT_MS
-  ) {
-    currentSpeed = 0.0f;
-    stepper.setSpeed(0.0f);
+  const unsigned long now = millis();
+  if (!rosReady) {
+    stopMotor();
+    if ((unsigned long)(now - lastAgentCheckMs) >= AGENT_CHECK_INTERVAL_MS) {
+      lastAgentCheckMs = now;
+      if (rmw_uros_ping_agent(AGENT_PING_TIMEOUT_MS, 1) == RMW_RET_OK) {
+        rosReady = createEntities();
+        if (!rosReady)
+          destroyEntities();
+        agentPingFailures = 0;
+        lastSpeedCommandMs = millis();
+      }
+    }
+    return;
   }
-
+  const rcl_ret_t result = rclc_executor_spin_some(&executor, RCL_US_TO_NS(10));
+  if (result != RCL_RET_OK && result != RCL_RET_TIMEOUT) {
+    destroyEntities();
+    return;
+  }
+  if ((unsigned long)(millis() - lastSpeedCommandMs) > COMMAND_TIMEOUT_MS)
+    stopMotor();
+  // Agent probes may block: perform them only while stopped so they cannot
+  // interrupt software-generated STEP pulses. Missing commands already stop us.
+  if (currentSpeed == 0.0f && (unsigned long)(now - lastAgentCheckMs) >= AGENT_CHECK_INTERVAL_MS) {
+    lastAgentCheckMs = now;
+    if (rmw_uros_ping_agent(AGENT_PING_TIMEOUT_MS, 1) == RMW_RET_OK) {
+      agentPingFailures = 0;
+    } else if (++agentPingFailures >= MAX_AGENT_PING_FAILURES) {
+      destroyEntities();
+      return;
+    }
+  }
   stepper.runSpeed();
 }
