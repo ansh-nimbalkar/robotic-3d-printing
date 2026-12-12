@@ -1,104 +1,229 @@
-## Installation and Setup
+# UR16e non-planar 3D printing
 
-This guide provides step-by-step instructions for setting up the complete software environment.
+Print an STL using AtomSlicer, ROS 2 Humble and a Portenta H7 extruder:
 
-### Prerequisites
-
-- Ubuntu 22.04 LTS (Jammy Jellyfish)
-- Ubuntu Pro account (free for personal use) for RT kernel access
-
-### 1. Real-Time Kernel Installation
-
-For optimal robot control performance, install the RT kernel via Ubuntu Pro:
-```bash
-# Sign up for Ubuntu Pro and attach PC
-sudo pro attach <your-token>
-
-# Enable RT kernel
-sudo pro enable realtime-kernel
-
-# Reboot system
-sudo reboot
+```text
+STL → AtomSlicer G-code + normals → TCP poses → calibrated joint trajectory
+    → move_ur → UR16e controller → execution progress → extrusion follower → Portenta
 ```
 
-### 2. ROS 2 Humble Installation
+The workflow below works with user-supplied STLs that fit the bed, robot workspace
+and tool clearance. Run commands from the repository root. Use the same job folder
+throughout, and choose a new folder for each model or slicing revision.
+
+## 1. Build and setup
+
+Requires Ubuntu 22.04, ROS 2 Humble, the official UR driver and `micro_ros_agent`.
+
 ```bash
-# Set up sources
-sudo apt install software-properties-common
-sudo add-apt-repository universe
-sudo apt update && sudo apt install curl -y
-export ROS_APT_SOURCE_VERSION=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest | grep -F "tag_name" | awk -F\" '{print $4}')
-curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo ${UBUNTU_CODENAME:-${VERSION_CODENAME}})_all.deb"
-sudo dpkg -i /tmp/ros2-apt-source.deb
-
-# Install ROS 2 Humble
-sudo apt update && sudo apt upgrade
-sudo apt install ros-humble-desktop
-sudo apt install ros-dev-tools
-
-# Environment setup
-echo "source /opt/ros/humble/setup.bash" >> ~/.bashrc
-source ~/.bashrc
+source /opt/ros/humble/setup.bash
+sudo apt install build-essential cmake python3-pip python3-colcon-common-extensions \
+  ros-humble-ur-robot-driver ros-humble-ur-controllers ros-humble-rviz2
+python3 -m pip install -r requirements.txt
+bash tools/build_workspace.sh
+cmake -S external/AtomSlicer -B external/AtomSlicer/build
+cmake --build external/AtomSlicer/build --parallel 4
 ```
 
-### 3. UR ROS 2 Driver Installation
+Source `tools/lab_env.bash` in each terminal. It also sources the agent installation
+at `~/micro_ros_agent_ws/install/local_setup.bash` when present.
+
+Settings are in `src/move_robot/config/ur16e_print.yaml`:
+
+| Setting | Working setup |
+| --- | --- |
+| Robot IP / real ROS domain | `192.168.0.100` / `91` |
+| Bed | 235 × 235 mm |
+| Tool0-to-tip offset | `[-65.73, 3.56, 99.38]` mm |
+| Extrusion | `221.43` steps/mm, scale `1.0`; remeasure after hardware changes |
+| Portenta / DRV8825 | USB serial, DIR pin 13, STEP pin 14 |
+
+Flash `Arduino/DRV8825_microros/DRV8825_microros.ino` to the Portenta H7 M7 using
+`micro_ros_arduino` for Humble and AccelStepper. Firmware uses domain 91 and a
+300 ms command-loss watchdog. ENABLE and microstep wiring are configured physically.
+Control nozzle/bed temperature externally; G-code heating, homing and fan commands
+are not executed. The driver, planner and probe must use the same robot calibration.
+
+## 2. Generate the AtomSlicer path
+
+Prepare an STL in millimetres, sized and oriented for printing. Set your input
+path and job folder:
+
 ```bash
-sudo apt-get install ros-humble-ur
+STL_FILE="/absolute/path/to/your_model.stl"
+JOB_DIR="$PWD/generated/my_model"
+mkdir -p "$JOB_DIR"
+
+external/AtomSlicer/build/slicer "$STL_FILE" \
+  -d 0.6 -h 0.5 -t 30 -b 2 -i 4 -o 1 \
+  -3 "$JOB_DIR/model.gcode" -p "$JOB_DIR/model.ply"
 ```
 
-### 4. Python Dependencies Installation
-```bash
-# Install Python development tools
-sudo apt install python3-dev python3-pip
+For the included example, set `STL_FILE="$PWD/STL/Hemisphere.stl"`.
 
-# Install required packages from requirements.txt
-mkdir -p ~/ros2_ws/src
-cd ~/ros2_ws/src
-git clone git@github.com:AbdulShahzeb/robot_control.git
-pip install -r requirements.txt
+- `-d`: nozzle diameter; `-h`: layer-height/nozzle-diameter ratio.
+- `-t` / `-b`: maximum top/bottom tilt in degrees.
+- `-i`: infill, 0 full / 1 hollow / 2 grid / 3 cubic / 4 gyroid.
+- `-o 1`: conformal top/bottom orientation; `-o 0`: smoothly conformal orientation.
+
+Adjust these example settings for your model and nozzle. **Use `-3`**: its normal
+comments provide the robot's non-planar orientations. Keep those comments intact.
+
+## 3. Generate the model's print frame
+
+Use the saved bed contacts only if the bed/tool setup is unchanged. Otherwise,
+[probe again](#bed-probing) and select the new contacts as `--input`.
+
+```bash
+source tools/lab_env.bash
+JOB_DIR="$PWD/generated/my_model"
+python3 -B tools/axisforge_bed_to_print_frame.py \
+  --input calibration/bed_contacts.yaml \
+  --calibration-file src/move_robot/config/ur16e_calibration.yaml \
+  --gcode "$JOB_DIR/model.gcode" --output "$JOB_DIR/print_frame.yaml" --approve
 ```
 
-### 5. Custom UR10e Models Installation
+`--approve` confirms the contacts belong to the current physical setup. The frame
+centres the model on the measured bed and includes its first-layer height—do not
+add that height again. Regenerate the frame and plan after changing G-code.
 
-The Robotics Toolbox doesn't include UR e-series models by default. Install custom models:
+## 4. Preview and simulate
+
+In a new terminal, set `JOB_DIR` to the folder created above:
+
 ```bash
-chmod +x install_ur_models.sh
-./install_ur_models.sh
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=189 ROS_LOCALHOST_ONLY=1
+JOB_DIR="$PWD/generated/my_model"
+ros2 launch move_robot ur16e_print.launch.py \
+  mode:=fake execute:=false extrude:=false rviz:=true \
+  config:="$PWD/src/move_robot/config/ur16e_print.yaml" \
+  gcode_file:="$JOB_DIR/model.gcode" \
+  bed_frame_file:="$JOB_DIR/print_frame.yaml" \
+  air_print_height_mm:=0 output_dir:="$JOB_DIR/simulation"
 ```
 
-### 6. Micro-ROS Setup
+Inspect the plan, then stop the preview and repeat with `execute:=true` to animate
+the fake robot. No hardware is required. In RViz use Fixed Frame `base`, RobotModel
+and Marker topics `/atomslicer/path`, `/atomslicer/travel_path`, `/atomslicer/normals`.
 
-For Arduino Portenta H7:
+If fake execution rejects its start alignment, update
+`src/move_robot/config/fake_initial_positions.yaml` to the preview's first target
+in radians, rebuild and restart. RViz does not check physical collisions.
 
-1. Install Arduino IDE 2.x from https://www.arduino.cc/en/software
-2. Add Arduino Mbed OS Portenta Boards via Board Manager
-3. Install the `AccelStepper` library via Library Manager
-4. Download latest `micro_ros_arduino` for Humble from [Releases](https://github.com/micro-ROS/micro_ros_arduino/releases)
-5. Upload the downloaded ZIP to the IDE using `Sketch -> Include library -> Add .ZIP Library...`
-6. Upload `DRV8825_microros.ino` to Portenta H7
-7. Install micro-ROS agent on PC: https://github.com/micro-ROS/micro_ros_setup
+## 5. Air-print
 
-### 8. Build This Package
+Start one driver in a separate terminal. Configure the pendant's External Control
+program with the laptop's robot-facing IP and keep that program running:
+
 ```bash
-cd ~/ros2_ws/
-colcon build --symlink-install
-source install/setup.bash
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=0
+ros2 launch move_robot ur16e_robot.launch.py \
+  mode:=real publish_frames:=false rviz:=true \
+  config:="$PWD/src/move_robot/config/ur16e_print.yaml"
 ```
 
-### Usage
+Keep this driver running. In another terminal:
+
 ```bash
-# First time setup (only do this once)
-cd ~/ros2_ws/src/robot_control
-cp local/ur_ros2_driver.sh local/ur10e_calibration.yaml local/microros.sh ~
-cd ~
-chmod +x ur_ros2_driver.sh && chmod +x microros.sh
-
-# Terminal 1: Start UR driver
-./ur_ros2_driver.sh
-
-# Terminal 2: Start micro-ROS agent
-./microros.sh
-
-# Terminal 3: Launch control system
-ros2 launch move_robot ur_master.launch.py
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=0
+JOB_DIR="$PWD/generated/my_model"
+ros2 launch move_robot ur16e_print.launch.py \
+  mode:=real execute:=true extrude:=false \
+  start_driver:=false start_agent:=false \
+  config:="$PWD/src/move_robot/config/ur16e_print.yaml" \
+  gcode_file:="$JOB_DIR/model.gcode" \
+  bed_frame_file:="$JOB_DIR/print_frame.yaml" \
+  air_print_height_mm:=30 output_dir:="$JOB_DIR/air_print"
 ```
+
+First use `execute:=false` to inspect the real-state plan and approach. Confirm
+`scaled_joint_trajectory_controller` is active with `ros2 control list_controllers`.
+If start alignment is rejected, reposition under supervision and replan. The
+approach is joint interpolation; inspect tool, bed, fixture and hose clearance.
+
+## 6. Print with extrusion
+
+After the air job stops, close its print launch and keep the driver running.
+Heat/purge externally, clear previous deposits and check the first-layer gap.
+Connect the Portenta to the laptop, then run:
+
+```bash
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=0
+JOB_DIR="$PWD/generated/my_model"
+ros2 launch move_robot ur16e_print.launch.py \
+  mode:=real execute:=true extrude:=true \
+  start_driver:=false start_agent:=true serial_device:=/dev/ttyACM0 \
+  config:="$PWD/src/move_robot/config/ur16e_print.yaml" \
+  gcode_file:="$JOB_DIR/model.gcode" \
+  bed_frame_file:="$JOB_DIR/print_frame.yaml" \
+  air_print_height_mm:=0 output_dir:="$JOB_DIR/material_print"
+```
+
+Use the actual serial device. Set `start_agent:=false` if an agent is already
+running. The follower handles deposition, travel and prime/retract dwells; do not
+publish manual motor commands during printing. Zero extra height offset worked
+for the saved hemisphere; check clearance for each setup/model.
+
+## Bed probing
+
+Reprobe after moving the bed or tool. Keep the driver running and stop print
+launches. **The probe automatically approaches point 1**: check placement and
+clearance in `src/move_robot/config/axisforge_probe.yaml` before starting.
+
+```bash
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=0
+mkdir -p generated/bed_session
+AXISFORGE_KINEMATICS_FILE="$PWD/src/move_robot/config/ur16e_calibration.yaml" \
+ros2 run print_control bed_probe \
+  --config "$PWD/src/move_robot/config/axisforge_probe.yaml" \
+  --output "$PWD/generated/bed_session/bed_contacts.yaml" --paper-mm 0.1
+```
+
+Use `w/s` for Z, `i/k` for Y, `j/l` for X, and `1–4` for finer Z steps.
+Space records contact; `n/p` lift and change point; `h` lifts; `q` lifts and quits.
+Record all nine contacts, then use that output in step 3. The rigid frame does
+not compensate bed unevenness.
+
+## Stop, adjust and record
+
+For controlled cancellation, keep the driver and agent alive until `CANCELED`:
+
+```bash
+source tools/lab_env.bash
+export ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=0
+ros2 topic pub --once /ur16e/cancel_atomslicer_trajectory \
+  std_msgs/msg/Bool '{data: true}'
+```
+
+Use the pendant/lab emergency stop for immediate danger. To run again, restart
+the print launch; jobs do not automatically resume.
+
+Adjust `printing.speed_multiplier`, `extrusion_scale` and `steps_per_mm` in the
+configuration, then replan. For filament calibration with a stationary arm, heated
+nozzle and running agent, use `ros2 run move_robot calibrate_extruder` with no print
+follower running.
+
+Each run saves joint trajectories, extrusion schedules and `measurements.jsonl`.
+Launch prints the actual directory; existing directories receive a new `run_*`
+child. Keep the whole folder together. Summarize a completed recording with:
+
+```bash
+python3 -B tools/print_metrics.py /path/to/run/measurements.jsonl
+```
+
+## File map
+
+| Path | Purpose |
+| --- | --- |
+| `src/move_robot/` | Planning, execution, extrusion, configuration and launches |
+| `src/atomslicer_bridge/` | G-code normals → TCP poses and RViz markers |
+| `external/AtomSlicer/`, `external/AxisForge/` | Slicer and original probe dependencies |
+| `Arduino/DRV8825_microros/` | Portenta firmware |
+| `calibration/`, `tools/` | Saved bed measurements and preparation/analysis helpers |
+| `STL/`, `src/move_robot/gcode/` | Included hemisphere model and working example toolpath |
+| `generated/` | Per-model files and recordings; ignored by Git |

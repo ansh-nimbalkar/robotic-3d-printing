@@ -1,0 +1,235 @@
+dry_run: false
+robot_type: ur16e
+reference_frame: base
+robot_calibration_hash: calib_912036121568766846
+description: Nozzle tip touching the bed through paper; robot Base frame, mm
+stamp: '2026-11-16T09:34:06'
+config: /home/ansh/Desktop/thesis/robotic-3d-printing/calibration/lab_20261116/axisforge_probe_from_centre.yaml
+paper_thickness_mm: 0.1
+nozzle_rpy_deg:
+- 180.0
+- 0.0
+- 90.0
+tcp_offset_mm:
+- -65.73
+- 3.56
+- 99.38
+transform:
+  origin_at_center: true
+  bed_size_mm:
+  - 235.0
+  - 235.0
+  x_offset: -865.296
+  y_offset: -615.605
+  z_offset: 100.537
+points:
+- point: 1
+  grid_xy:
+  - 30.0
+  - 30.0
+  gcode_xy:
+  - 62.50000749999998
+  - 59.0
+  nozzle_base_mm:
+  - -717.7963
+  - -468.1228
+  - 101.3188
+  bed_z_mm: 101.2188
+  commanded_base_mm:
+  - -717.796
+  - -468.105
+  - 101.287
+  joints_rad:
+  - 0.295135
+  - -0.688688
+  - 1.173091
+  - -2.055428
+  - -1.567387
+  - 0.299631
+- point: 2
+  grid_xy:
+  - 117.5
+  - 30.0
+  gcode_xy:
+  - 150.00000749999998
+  - 59.0
+  nozzle_base_mm:
+  - -630.304
+  - -468.1206
+  - 100.5442
+  bed_z_mm: 100.4442
+  commanded_base_mm:
+  - -630.296
+  - -468.105
+  - 100.537
+  joints_rad:
+  - 0.33
+  - -0.828039
+  - 1.474398
+  - -2.217395
+  - -1.567762
+  - 0.335253
+- point: 3
+  grid_xy:
+  - 205.0
+  - 30.0
+  gcode_xy:
+  - 237.50000749999998
+  - 59.0
+  nozzle_base_mm:
+  - -542.7774
+  - -468.1213
+  - 99.7572
+  bed_z_mm: 99.6572
+  commanded_base_mm:
+  - -542.796
+  - -468.105
+  - 99.737
+  joints_rad:
+  - 0.373456
+  - -0.944756
+  - 1.72379
+  - -2.350033
+  - -1.568106
+  - 0.379191
+- point: 4
+  grid_xy:
+  - 205.0
+  - 117.5
+  gcode_xy:
+  - 237.50000749999998
+  - 146.5
+  nozzle_base_mm:
+  - -542.7948
+  - -380.6281
+  - 100.2608
+  bed_z_mm: 100.1608
+  commanded_base_mm:
+  - -542.796
+  - -380.605
+  - 100.237
+  joints_rad:
+  - 0.241095
+  - -1.018434
+  - 1.875135
+  - -2.427728
+  - -1.568345
+  - 0.247137
+- point: 5
+  grid_xy:
+  - 117.5
+  - 117.5
+  gcode_xy:
+  - 150.00000749999998
+  - 146.5
+  nozzle_base_mm:
+  - -630.3045
+  - -380.5966
+  - 101.0021
+  bed_z_mm: 100.9021
+  commanded_base_mm:
+  - -630.296
+  - -380.605
+  - 100.987
+  joints_rad:
+  - 0.210732
+  - -0.900267
+  - 1.625586
+  - -2.296302
+  - -1.567966
+  - 0.216329
+- point: 6
+  grid_xy:
+  - 30.0
+  - 117.5
+  gcode_xy:
+  - 62.50000749999998
+  - 146.5
+  nozzle_base_mm:
+  - -717.789
+  - -380.6198
+  - 101.7131
+  bed_z_mm: 101.6131
+  commanded_base_mm:
+  - -717.796
+  - -380.605
+  - 101.687
+  joints_rad:
+  - 0.187076
+  - -0.764761
+  - 1.335399
+  - -2.141644
+  - -1.567585
+  - 0.191974
+- point: 7
+  grid_xy:
+  - 30.0
+  - 205.0
+  gcode_xy:
+  - 62.50000749999998
+  - 234.0
+  nozzle_base_mm:
+  - -717.8064
+  - -293.0859
+  - 102.2563
+  bed_z_mm: 102.1563
+  commanded_base_mm:
+  - -717.796
+  - -293.105
+  - 102.237
+  joints_rad:
+  - 0.071459
+  - -0.820588
+  - 1.452613
+  - -2.203039
+  - -1.567725
+  - 0.076689
+- point: 8
+  grid_xy:
+  - 117.5
+  - 205.0
+  gcode_xy:
+  - 150.00000749999998
+  - 234.0
+  nozzle_base_mm:
+  - -630.3271
+  - -293.098
+  - 101.5806
+  bed_z_mm: 101.4806
+  commanded_base_mm:
+  - -630.296
+  - -293.105
+  - 101.537
+  joints_rad:
+  - 0.081011
+  - -0.955423
+  - 1.738972
+  - -2.35463
+  - -1.568136
+  - 0.086828
+- point: 9
+  grid_xy:
+  - 205.0
+  - 205.0
+  gcode_xy:
+  - 237.50000749999998
+  - 234.0
+  nozzle_base_mm:
+  - -542.8013
+  - -293.102
+  - 101.0067
+  bed_z_mm: 100.9067
+  commanded_base_mm:
+  - -542.796
+  - -293.105
+  - 100.987
+  joints_rad:
+  - 0.093556
+  - -1.076955
+  - 1.991883
+  - -2.48593
+  - -1.568532
+  - 0.099806
+measurement_approved: true
+nozzle_tip_verified: true
+original_probe_file: /home/ansh/Desktop/thesis/robotic-3d-printing/calibration/bed_contacts.yaml

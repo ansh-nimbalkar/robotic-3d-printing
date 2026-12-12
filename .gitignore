@@ -1,16 +1,23 @@
-# ROS2 / colcon generated folders
-build/
-install/
-log/
+# ROS workspace and slicer build products
+/build/
+/install/
+/log/
+/external/AtomSlicer/build/
 
-# Python cache
+# Per-job toolpaths, schedules and recordings
+/generated/
+/runs/
+
+# Local environment and editor files
 __pycache__/
-*.pyc
-
-# VS Code local workspace settings, optional
+*.py[cod]
+.venv/
 .vscode/
-
-# Temporary files
+.DS_Store
 *.swp
 *.swo
-.DS_Store
+
+# Local archives and measurement exports
+*.tar.gz
+*.bag
+*.db3
